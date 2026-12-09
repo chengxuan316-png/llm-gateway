@@ -25,6 +25,14 @@ case "$MODE" in
   *) echo "mode must be virtual or platform"; exit 1 ;;
 esac
 
+# 端口被占用时，新网关起不来，脚本却会连到旧进程上测出错误的数据。先检查，有问题直接报错退出
+for PORT in 8080 9000; do
+  if curl -s -o /dev/null --max-time 2 "localhost:$PORT"; then
+    echo "ERROR: port $PORT is already in use. Stop the running gateway/mock first (lsof -i :$PORT)." >&2
+    exit 1
+  fi
+done
+
 [ -f "$RESULTS" ] || echo "mode,concurrency,ok,failed,rps,ttft_p50_ms,ttft_p99_ms,total_p50_ms,total_p99_ms,ttft_p90_ms,jvm_threads,tomcat_busy_threads,inflight" > "$RESULTS"
 
 cleanup() { kill "${GW_PID:-}" "${MOCK_PID:-}" 2>/dev/null || true; }
@@ -41,10 +49,17 @@ GATEWAY_ADMIN_TOKEN=$ADMIN java -Xmx1g -jar target/llm-gateway-0.0.1-SNAPSHOT.ja
   --spring.threads.virtual.enabled=$VIRTUAL --logging.level.com.sean=WARN > /tmp/bench-gateway-$MODE.log 2>&1 &
 GW_PID=$!
 for _ in $(seq 1 60); do curl -sf -o /dev/null localhost:8080/actuator/health && break; sleep 1; done
+if ! kill -0 "$GW_PID" 2>/dev/null; then
+  echo "ERROR: gateway failed to start, see /tmp/bench-gateway-$MODE.log" >&2
+  exit 1
+fi
 
 # 不限流、不计费的 key，压的是网关本身
 KEY=$(curl -sf localhost:8080/admin/keys -H "X-Admin-Token: $ADMIN" -H 'Content-Type: application/json' \
-  -d '{"name":"benchmark"}' | sed -E 's/.*"key":"([^"]+)".*/\1/')
+  -d '{"name":"benchmark"}' | sed -E 's/.*"key":"([^"]+)".*/\1/') || {
+  echo "ERROR: could not create an API key on the gateway" >&2
+  exit 1
+}
 
 metric() { curl -s localhost:8080/actuator/prometheus | awk -v m="$1" '$1 ~ "^"m {sum+=$2} END {printf "%d", sum}'; }
 
