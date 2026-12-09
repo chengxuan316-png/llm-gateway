@@ -1,0 +1,95 @@
+package com.sean.llm_gateway.quota;
+
+import java.sql.Timestamp;
+import java.sql.Types;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/**
+ * usage_logs 表的读写。批量写入用 JdbcTemplate.batchUpdate：
+ * 一批几百条只需要一次网络往返（配合 JDBC 参数 rewriteBatchedStatements=true，
+ * MySQL 驱动会把它们改写成一条多值 INSERT）。
+ */
+@Repository
+public class UsageLogRepository {
+
+    private static final String INSERT = """
+            INSERT INTO usage_logs (request_id, key_id, model, provider, stream, status, outcome,
+                                    prompt_tokens, completion_tokens, usage_estimated, cost_micros,
+                                    ttft_ms, latency_ms, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""";
+
+    private static final String DEDUCT = """
+            UPDATE api_keys SET balance_micros = balance_micros - ? WHERE id = ? AND balance_micros IS NOT NULL""";
+
+    private final JdbcTemplate jdbc;
+    private final TransactionTemplate transaction;
+
+    public UsageLogRepository(JdbcTemplate jdbc, TransactionTemplate transaction) {
+        this.jdbc = jdbc;
+        this.transaction = transaction;
+    }
+
+    /**
+     * 在同一个事务里：插入这一批日志，并按 key 汇总扣减数据库余额。
+     * 同一个事务保证"日志写了、钱没扣"或"钱扣了、日志没写"都不会发生。
+     * 按 key 汇总后再扣：一批里同一个 key 有 300 条记录，只需要更新 1 次，而不是 300 次。
+     */
+    public void saveBatch(List<UsageRecord> batch) {
+        Map<Long, Long> costByKey = batch.stream()
+                .filter(r -> r.metered() && r.costMicros() > 0)
+                .collect(Collectors.groupingBy(UsageRecord::keyId, Collectors.summingLong(UsageRecord::costMicros)));
+        List<Object[]> deductions = new ArrayList<>();
+        costByKey.forEach((keyId, cost) -> deductions.add(new Object[] {cost, keyId}));
+
+        transaction.executeWithoutResult(status -> {
+            jdbc.batchUpdate(INSERT, batch, batch.size(), (ps, r) -> {
+                ps.setString(1, r.requestId());
+                ps.setLong(2, r.keyId());
+                ps.setString(3, r.model());
+                ps.setString(4, r.provider());
+                ps.setBoolean(5, r.stream());
+                ps.setInt(6, r.status());
+                ps.setString(7, r.outcome());
+                ps.setInt(8, r.promptTokens());
+                ps.setInt(9, r.completionTokens());
+                ps.setBoolean(10, r.usageEstimated());
+                ps.setLong(11, r.costMicros());
+                if (r.ttftMs() == null) {
+                    ps.setNull(12, Types.INTEGER);
+                } else {
+                    ps.setInt(12, r.ttftMs());
+                }
+                ps.setInt(13, r.latencyMs());
+                ps.setTimestamp(14, Timestamp.valueOf(r.createdAt()));
+            });
+            if (!deductions.isEmpty()) {
+                jdbc.batchUpdate(DEDUCT, deductions);
+            }
+        });
+    }
+
+    /** 某个 key 最近的请求记录，给管理接口用。 */
+    public List<Map<String, Object>> recent(long keyId, int limit) {
+        return jdbc.queryForList("""
+                SELECT request_id, model, provider, stream, status, outcome, prompt_tokens, completion_tokens,
+                       usage_estimated, cost_micros, ttft_ms, latency_ms, created_at
+                FROM usage_logs WHERE key_id = ? ORDER BY id DESC LIMIT ?""", keyId, limit);
+    }
+
+    /** 某个 key 的累计用量。走 (key_id, created_at) 索引。 */
+    public Map<String, Object> totals(long keyId) {
+        return jdbc.queryForMap("""
+                SELECT COUNT(*) AS requests,
+                       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(SUM(cost_micros), 0) AS cost_micros
+                FROM usage_logs WHERE key_id = ?""", keyId);
+    }
+}

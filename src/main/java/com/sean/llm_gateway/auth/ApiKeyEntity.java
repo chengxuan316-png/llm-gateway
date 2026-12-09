@@ -24,4 +24,10 @@ public class ApiKeyEntity {
     private String status;
     private LocalDateTime createdAt;
     private LocalDateTime expiresAt;
+    /** 每分钟最多请求数，null 不限 */
+    private Integer rpmLimit;
+    /** 每分钟最多 token 数，null 不限 */
+    private Integer tpmLimit;
+    /** 余额（百万分之一美元），null 表示这个 key 不计费 */
+    private Long balanceMicros;
 }

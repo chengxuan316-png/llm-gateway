@@ -55,14 +55,14 @@ class ApiKeyAuthTests extends GatewayTestSupport {
         assertThat(response.statusCode()).isEqualTo(401);
         assertThat(response.body()).doesNotContain(fake); // 错误信息里只露前缀，不回显完整 key
         // "不存在"也写进了 Redis，同一个假 key 再来不会打到 MySQL（防缓存穿透）
-        assertThat(redis.opsForValue().get("gw:apikey:" + ApiKeys.sha256Hex(fake))).isEqualTo("NONE");
+        assertThat(redis.opsForValue().get("gw:apikey:v2:" + ApiKeys.sha256Hex(fake))).isEqualTo("NONE");
     }
 
     @Test
     void validKeyIsCachedInRedisAndServedEvenIfDatabaseRowDisappears() throws Exception {
         var created = apiKeyService.create("cache-test", null);
         assertThat(postWithKey(created.key(), CHAT).statusCode()).isEqualTo(200);
-        assertThat(redis.opsForValue().get("gw:apikey:" + ApiKeys.sha256Hex(created.key()))).contains("cache-test");
+        assertThat(redis.opsForValue().get("gw:apikey:v2:" + ApiKeys.sha256Hex(created.key()))).contains("cache-test");
 
         // 直接删数据库行（绕过 service，不触发缓存失效）：仍然能通过，说明确实走的是缓存
         mapper.deleteById(created.id());

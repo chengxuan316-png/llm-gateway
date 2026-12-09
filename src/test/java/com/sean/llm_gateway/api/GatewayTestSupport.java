@@ -23,7 +23,7 @@ import tools.jackson.databind.json.JsonMapper;
  * MySQL 和 Redis 是 Testcontainers 起的真容器。每个测试类开始时创建一个有效的虚拟 key。
  *
  * 对外模型名：
- *   gpt-test    → OpenAI 协议，上游模型名 upstream-gpt
+ *   gpt-test    → OpenAI 协议，上游模型名 upstream-gpt，单价：输入 1 微美元/token，输出 2 微美元/token
  *   claude-test → Anthropic 协议，上游模型名 upstream-claude
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
@@ -43,6 +43,9 @@ abstract class GatewayTestSupport {
         registry.add("gateway.providers.stub-anthropic.api-key", () -> "sk-ant-secret");
         registry.add("gateway.models.gpt-test.provider", () -> "stub-openai");
         registry.add("gateway.models.gpt-test.upstream-model", () -> "upstream-gpt");
+        registry.add("gateway.models.gpt-test.input-price", () -> "1.0");
+        registry.add("gateway.models.gpt-test.output-price", () -> "2.0");
+        registry.add("gateway.quota.usage-flush-interval", () -> "100ms");
         registry.add("gateway.models.claude-test.provider", () -> "stub-anthropic");
         registry.add("gateway.models.claude-test.upstream-model", () -> "upstream-claude");
         registry.add("gateway.admin-token", () -> ADMIN_TOKEN);

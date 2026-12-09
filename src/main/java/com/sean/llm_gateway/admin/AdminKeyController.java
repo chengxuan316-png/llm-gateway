@@ -1,5 +1,6 @@
 package com.sean.llm_gateway.admin;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -10,53 +11,78 @@ import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.sean.llm_gateway.auth.ApiKeyEntity;
 import com.sean.llm_gateway.auth.ApiKeyService;
+import com.sean.llm_gateway.quota.Pricing;
+import com.sean.llm_gateway.quota.UsageLogRepository;
 
 /**
- * 管理虚拟 key 的接口，受 AdminTokenFilter 保护。
+ * 管理虚拟 key 的接口，受 AdminTokenFilter 保护。金额对外一律用美元（BigDecimal），内部存微美元。
  *
- *   POST /admin/keys                 创建，返回明文 key（只返回这一次）
- *   GET  /admin/keys                 列表（不含明文和哈希）
- *   POST /admin/keys/{id}/disable    禁用，所有网关实例立即生效
+ *   POST /admin/keys                  创建，返回明文 key（只返回这一次）
+ *   GET  /admin/keys                  列表（不含明文和哈希）
+ *   POST /admin/keys/{id}/disable     禁用，所有网关实例立即生效
+ *   PUT  /admin/keys/{id}/limits      修改 RPM/TPM 上限（null 表示不限）
+ *   POST /admin/keys/{id}/topup       充值
+ *   GET  /admin/keys/{id}/usage       累计用量和最近的请求
  */
 @RestController
 @RequestMapping("/admin/keys")
 public class AdminKeyController {
 
     private final ApiKeyService apiKeyService;
+    private final UsageLogRepository usageLogs;
 
-    public AdminKeyController(ApiKeyService apiKeyService) {
+    public AdminKeyController(ApiKeyService apiKeyService, UsageLogRepository usageLogs) {
         this.apiKeyService = apiKeyService;
+        this.usageLogs = usageLogs;
     }
 
-    public record CreateKeyRequest(String name, Integer expiresInDays) {
+    /** @param balanceUsd 初始余额；不填表示这个 key 不计费 */
+    public record CreateKeyRequest(String name, Integer expiresInDays, Integer rpmLimit, Integer tpmLimit,
+                                   BigDecimal balanceUsd) {
     }
 
-    public record KeyView(long id, String name, String prefix, String status,
-                          LocalDateTime createdAt, LocalDateTime expiresAt) {
-        static KeyView from(ApiKeyEntity entity) {
-            return new KeyView(entity.getId(), entity.getName(), entity.getKeyPrefix(), entity.getStatus(),
-                    entity.getCreatedAt(), entity.getExpiresAt());
+    public record LimitsRequest(Integer rpmLimit, Integer tpmLimit) {
+    }
+
+    public record TopUpRequest(BigDecimal amountUsd) {
+    }
+
+    public record KeyView(long id, String name, String prefix, String status, LocalDateTime createdAt,
+                          LocalDateTime expiresAt, Integer rpmLimit, Integer tpmLimit, BigDecimal balanceUsd) {
+        static KeyView from(ApiKeyEntity e) {
+            return new KeyView(e.getId(), e.getName(), e.getKeyPrefix(), e.getStatus(), e.getCreatedAt(),
+                    e.getExpiresAt(), e.getRpmLimit(), e.getTpmLimit(),
+                    e.getBalanceMicros() == null ? null : Pricing.microsToUsd(e.getBalanceMicros()));
         }
     }
 
     @PostMapping
     public ResponseEntity<?> create(@RequestBody CreateKeyRequest request) {
         if (request == null || !StringUtils.hasText(request.name())) {
-            return ResponseEntity.badRequest().body(error("'name' is required"));
+            return badRequest("'name' is required");
         }
         if (request.expiresInDays() != null && request.expiresInDays() <= 0) {
-            return ResponseEntity.badRequest().body(error("'expiresInDays' must be positive"));
+            return badRequest("'expiresInDays' must be positive");
+        }
+        if (isNegative(request.rpmLimit()) || isNegative(request.tpmLimit())) {
+            return badRequest("limits must not be negative");
+        }
+        if (request.balanceUsd() != null && request.balanceUsd().signum() < 0) {
+            return badRequest("'balanceUsd' must not be negative");
         }
         LocalDateTime expiresAt = request.expiresInDays() == null ? null
                 : LocalDateTime.now().plusDays(request.expiresInDays());
-        return ResponseEntity.status(HttpStatus.CREATED)
-                .body(apiKeyService.create(request.name().trim(), expiresAt));
+        Long balance = request.balanceUsd() == null ? null : Pricing.usdToMicros(request.balanceUsd());
+        return ResponseEntity.status(HttpStatus.CREATED).body(apiKeyService.create(new ApiKeyService.KeySpec(
+                request.name().trim(), expiresAt, request.rpmLimit(), request.tpmLimit(), balance)));
     }
 
     @GetMapping
@@ -66,9 +92,54 @@ public class AdminKeyController {
 
     @PostMapping("/{id}/disable")
     public ResponseEntity<?> disable(@PathVariable long id) {
-        return apiKeyService.disable(id)
-                ? ResponseEntity.noContent().build()
-                : ResponseEntity.status(HttpStatus.NOT_FOUND).body(error("API key " + id + " not found"));
+        return apiKeyService.disable(id) ? ResponseEntity.noContent().build() : notFound(id);
+    }
+
+    @PutMapping("/{id}/limits")
+    public ResponseEntity<?> setLimits(@PathVariable long id, @RequestBody LimitsRequest request) {
+        if (request == null || isNegative(request.rpmLimit()) || isNegative(request.tpmLimit())) {
+            return badRequest("limits must not be negative");
+        }
+        return apiKeyService.setLimits(id, request.rpmLimit(), request.tpmLimit())
+                ? ResponseEntity.noContent().build() : notFound(id);
+    }
+
+    @PostMapping("/{id}/topup")
+    public ResponseEntity<?> topUp(@PathVariable long id, @RequestBody TopUpRequest request) {
+        if (request == null || request.amountUsd() == null || request.amountUsd().signum() <= 0) {
+            return badRequest("'amountUsd' must be positive");
+        }
+        if (!apiKeyService.topUp(id, Pricing.usdToMicros(request.amountUsd()))) {
+            return notFound(id);
+        }
+        return ResponseEntity.ok(KeyView.from(apiKeyService.get(id).orElseThrow()));
+    }
+
+    @GetMapping("/{id}/usage")
+    public ResponseEntity<?> usage(@PathVariable long id, @RequestParam(defaultValue = "20") int limit) {
+        if (apiKeyService.get(id).isEmpty()) {
+            return notFound(id);
+        }
+        Map<String, Object> totals = usageLogs.totals(id);
+        long costMicros = ((Number) totals.get("cost_micros")).longValue();
+        return ResponseEntity.ok(Map.of(
+                "requests", totals.get("requests"),
+                "promptTokens", totals.get("prompt_tokens"),
+                "completionTokens", totals.get("completion_tokens"),
+                "costUsd", Pricing.microsToUsd(costMicros),
+                "recent", usageLogs.recent(id, Math.clamp(limit, 1, 200))));
+    }
+
+    private static boolean isNegative(Integer value) {
+        return value != null && value < 0;
+    }
+
+    private static ResponseEntity<?> badRequest(String message) {
+        return ResponseEntity.badRequest().body(error(message));
+    }
+
+    private static ResponseEntity<?> notFound(long id) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(error("API key " + id + " not found"));
     }
 
     private static Object error(String message) {

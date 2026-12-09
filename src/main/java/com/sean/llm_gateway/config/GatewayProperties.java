@@ -1,5 +1,6 @@
 package com.sean.llm_gateway.config;
 
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.Map;
 
@@ -14,6 +15,7 @@ import com.sean.llm_gateway.provider.ProviderType;
  * providers：有哪些上游厂商（类型、地址、密钥）
  * models：对外暴露的模型名 → 由哪个厂商的哪个模型来服务
  * keyCache：虚拟 key 的多级缓存参数
+ * quota：限流和计费参数
  * adminToken：管理接口的口令，不配置就关闭管理接口
  */
 @ConfigurationProperties(prefix = "gateway")
@@ -23,6 +25,7 @@ public record GatewayProperties(
         Map<String, Provider> providers,
         Map<String, ModelRoute> models,
         @DefaultValue KeyCache keyCache,
+        @DefaultValue Quota quota,
         String adminToken) {
 
     public GatewayProperties {
@@ -36,8 +39,10 @@ public record GatewayProperties(
     /**
      * @param provider      providers 里的名字
      * @param upstreamModel 发给厂商的真实模型名；不填就和对外的名字一样
+     * @param inputPrice    输入单价，美元 / 每百万 token；不填表示免费
+     * @param outputPrice   输出单价，美元 / 每百万 token；不填表示免费
      */
-    public record ModelRoute(String provider, String upstreamModel) {
+    public record ModelRoute(String provider, String upstreamModel, BigDecimal inputPrice, BigDecimal outputPrice) {
     }
 
     /**
@@ -51,5 +56,20 @@ public record GatewayProperties(
             @DefaultValue("10000") long localMaxSize,
             @DefaultValue("10m") Duration redisTtl,
             @DefaultValue("60s") Duration negativeTtl) {
+    }
+
+    /**
+     * @param window                  限流的时间窗口（RPM/TPM 里的 "M"）
+     * @param defaultCompletionTokens 请求没写 max_tokens 时，预估输出多少 token（用于预扣和 TPM 预占）
+     * @param usageQueueCapacity      用量日志内存队列的容量；满了会丢弃并告警，不阻塞请求
+     * @param usageBatchSize          每批最多写多少条用量日志
+     * @param usageFlushInterval      队列不满一批时，最长多久写一次库
+     */
+    public record Quota(
+            @DefaultValue("60s") Duration window,
+            @DefaultValue("1024") int defaultCompletionTokens,
+            @DefaultValue("10000") int usageQueueCapacity,
+            @DefaultValue("500") int usageBatchSize,
+            @DefaultValue("1s") Duration usageFlushInterval) {
     }
 }

@@ -35,7 +35,11 @@ import tools.jackson.databind.json.JsonMapper;
 @Component
 public class ApiKeyCache {
 
-    static final String REDIS_KEY_PREFIX = "gw:apikey:";
+    /**
+     * 带版本号：缓存的 JSON 结构变了（比如 P2 加了限流字段），换个前缀就不会读到旧格式的数据，
+     * 旧数据等它自然过期即可，不用停机清缓存。
+     */
+    static final String REDIS_KEY_PREFIX = "gw:apikey:v2:";
     public static final String INVALIDATE_CHANNEL = "gw:apikey:invalidate";
     static final String NOT_FOUND = "NONE";
 

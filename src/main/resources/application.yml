@@ -9,7 +9,8 @@ spring:
       enabled: true
   # 本地开发：先 docker compose up -d 启动 MySQL 和 Redis
   datasource:
-    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/llm_gateway
+    # rewriteBatchedStatements：让驱动把批量 INSERT 合并成一条多值 INSERT，用量日志批量写入靠它提速
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/llm_gateway?rewriteBatchedStatements=true
     username: ${MYSQL_USER:gateway}
     password: ${MYSQL_PASSWORD:gateway}
   data:
@@ -29,6 +30,13 @@ gateway:
     local-ttl: 30s
     redis-ttl: 10m
     negative-ttl: 60s
+
+  # 限流和计费
+  quota:
+    window: 60s                     # RPM / TPM 的统计窗口
+    default-completion-tokens: 1024 # 请求没写 max_tokens 时，按这么多输出 token 预占和预扣
+    usage-batch-size: 500           # 用量日志每批最多写多少条
+    usage-flush-interval: 1s        # 不满一批时最长多久写一次
 
   # 建立 TCP 连接的超时
   connect-timeout: 5s
@@ -54,13 +62,18 @@ gateway:
       api-key: ${ANTHROPIC_API_KEY:}
 
   # 对外的模型名 → 由哪个厂商的哪个模型服务。客户端只认左边的名字，换厂商只改这里
+  # input-price / output-price：美元 / 每百万 token，不写表示免费。真实模型按厂商官网价格填写
   models:
     mock-gpt:
       provider: mock-openai
       upstream-model: mock-llm
+      input-price: 0.15
+      output-price: 0.60
     mock-claude:
       provider: mock-anthropic
       upstream-model: mock-claude
+      input-price: 1.00
+      output-price: 5.00
     deepseek-flash:
       provider: deepseek
     claude-haiku:

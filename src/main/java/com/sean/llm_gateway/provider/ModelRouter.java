@@ -1,5 +1,6 @@
 package com.sean.llm_gateway.provider;
 
+import java.math.BigDecimal;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
@@ -36,7 +37,11 @@ public class ModelRouter {
         GatewayProperties.Provider provider = properties.providers().get(route.provider());
         String upstreamModel = StringUtils.hasText(route.upstreamModel()) ? route.upstreamModel() : model;
         return Optional.of(new ResolvedRoute(model, upstreamModel, route.provider(), provider,
-                adapters.get(provider.type())));
+                adapters.get(provider.type()), priceOrZero(route.inputPrice()), priceOrZero(route.outputPrice())));
+    }
+
+    private static BigDecimal priceOrZero(BigDecimal price) {
+        return price == null ? BigDecimal.ZERO : price;
     }
 
     /** 对外可用的模型列表，给 GET /v1/models 用。 */
@@ -57,6 +62,11 @@ public class ModelRouter {
             if (!properties.providers().containsKey(route.provider())) {
                 throw new IllegalStateException(
                         "gateway.models." + model + " points to unknown provider '" + route.provider() + "'");
+            }
+            for (BigDecimal price : new BigDecimal[] {route.inputPrice(), route.outputPrice()}) {
+                if (price != null && price.signum() < 0) {
+                    throw new IllegalStateException("gateway.models." + model + " has a negative price");
+                }
             }
         });
     }

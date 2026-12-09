@@ -7,8 +7,10 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,10 +19,16 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.sean.llm_gateway.auth.ApiKeyAuthFilter;
 import com.sean.llm_gateway.auth.ApiKeyInfo;
+import com.sean.llm_gateway.config.GatewayProperties;
 import com.sean.llm_gateway.provider.InvalidRequestException;
 import com.sean.llm_gateway.provider.ModelRouter;
 import com.sean.llm_gateway.provider.ResolvedRoute;
 import com.sean.llm_gateway.provider.StreamTranslator;
+import com.sean.llm_gateway.quota.Pricing;
+import com.sean.llm_gateway.quota.QuotaService;
+import com.sean.llm_gateway.quota.TokenEstimates;
+import com.sean.llm_gateway.quota.UsageLogWriter;
+import com.sean.llm_gateway.quota.UsageRecord;
 import com.sean.llm_gateway.sse.SseEvent;
 import com.sean.llm_gateway.sse.SseEventReader;
 import com.sean.llm_gateway.upstream.UpstreamClient;
@@ -35,8 +43,9 @@ import tools.jackson.databind.node.ObjectNode;
 /**
  * 对外暴露 OpenAI 兼容的 /v1/chat/completions。
  *
- * 处理流程：解析请求 → 按 model 查路由 → 适配器翻译请求 → 调上游 → 适配器翻译响应 → 写回客户端。
- * Controller 只负责这个流程本身，和具体厂商的格式无关，格式差异全部在适配器里处理。
+ * 处理流程：解析请求 → 按 model 查路由 → 适配器翻译请求 → 限流和预扣费 → 调上游
+ *          → 适配器翻译响应 → 写回客户端 → 结算、记用量日志。
+ * Controller 只负责这个流程本身，厂商格式差异在适配器里，限流计费在 QuotaService 里。
  *
  * 整个方法是同步阻塞的写法：每个请求跑在自己的虚拟线程上，
  * 等上游、写客户端时阻塞都没关系，阻塞期间虚拟线程会让出 carrier。
@@ -48,28 +57,54 @@ public class ChatCompletionController {
 
     private final ModelRouter router;
     private final UpstreamClient upstreamClient;
+    private final QuotaService quotaService;
+    private final UsageLogWriter usageLogWriter;
     private final JsonMapper jsonMapper;
     private final ErrorResponses errors;
+    private final int defaultCompletionTokens;
 
-    public ChatCompletionController(ModelRouter router, UpstreamClient upstreamClient, JsonMapper jsonMapper,
-                                    ErrorResponses errors) {
+    public ChatCompletionController(ModelRouter router, UpstreamClient upstreamClient, QuotaService quotaService,
+                                    UsageLogWriter usageLogWriter, JsonMapper jsonMapper, ErrorResponses errors,
+                                    GatewayProperties properties) {
         this.router = router;
         this.upstreamClient = upstreamClient;
+        this.quotaService = quotaService;
+        this.usageLogWriter = usageLogWriter;
         this.jsonMapper = jsonMapper;
         this.errors = errors;
+        this.defaultCompletionTokens = properties.quota().defaultCompletionTokens();
     }
 
-    /** 一次请求的结局，写进日志，后面接监控时会变成指标的标签。 */
+    /** 一次请求的结局，写进日志和用量表，后面接监控时会变成指标的标签。 */
     enum Outcome {
-        OK, BAD_REQUEST, UPSTREAM_ERROR_STATUS, UPSTREAM_UNAVAILABLE, UPSTREAM_TIMEOUT, UPSTREAM_BROKEN, CLIENT_ABORT
+        OK, BAD_REQUEST, RATE_LIMITED, UPSTREAM_ERROR_STATUS, UPSTREAM_UNAVAILABLE, UPSTREAM_TIMEOUT,
+        UPSTREAM_BROKEN, CLIENT_ABORT, INTERNAL_ERROR;
+
+        /** 上游是否可能已经产生了输出（需要计费） */
+        boolean upstreamMayHaveGenerated() {
+            return this == OK || this == CLIENT_ABORT || this == UPSTREAM_BROKEN;
+        }
     }
 
     @PostMapping("/v1/chat/completions")
     public void chatCompletions(HttpServletRequest httpRequest, HttpServletResponse response) throws IOException {
         RequestStats stats = new RequestStats();
-        // 鉴权过滤器已经校验过 key，这里只取出来记日志（后面限流、计费也按它来）
+        response.setHeader("X-Request-Id", stats.requestId); // 用户报问题时带上它，就能在日志里定位到这个请求
+        try {
+            handle(httpRequest, response, stats);
+        } finally {
+            // 兜底：任何意料之外的异常也要结算，否则预扣的钱和占用的 TPM 就永远不会退回
+            if (!stats.finished) {
+                finish(stats.end(Outcome.INTERNAL_ERROR, 500));
+            }
+        }
+    }
+
+    private void handle(HttpServletRequest httpRequest, HttpServletResponse response, RequestStats stats)
+            throws IOException {
+        // 鉴权过滤器已经校验过 key，这里取出来用于限流、计费和日志
         if (httpRequest.getAttribute(ApiKeyAuthFilter.ATTRIBUTE) instanceof ApiKeyInfo key) {
-            stats.keyId = key.id();
+            stats.key = key;
         }
         // 直接读原始字节，不走 @RequestBody：curl -d 默认发表单类型，会被当成表单参数解析掉
         byte[] body = httpRequest.getInputStream().readAllBytes();
@@ -92,15 +127,31 @@ public class ChatCompletionController {
             return;
         }
         ResolvedRoute route = resolved.get();
-        stats.provider = route.providerName();
+        stats.route = route;
 
         // 2. 适配器把 OpenAI 格式翻译成上游格式；不支持的功能在这里就拒绝，不浪费一次上游调用
-        HttpRequest.Builder upstreamRequest = buildUpstreamRequest(route, request, stats.stream, response, stats);
-        if (upstreamRequest == null) {
+        HttpRequest.Builder upstreamRequest;
+        try {
+            upstreamRequest = route.adapter().buildRequest(request, route, stats.stream);
+        } catch (InvalidRequestException e) {
+            badRequest(response, stats, 400, e.getMessage(), null);
             return;
         }
 
-        // 3. 调上游。到这里只等到了响应头，响应体还没开始读
+        // 3. 限流和预扣费。放在请求翻译之后：格式错误的请求不该占用额度
+        if (stats.key != null) {
+            stats.promptEstimate = TokenEstimates.prompt(body.length);
+            QuotaService.Decision decision = quotaService.admit(stats.key, route, stats.promptEstimate,
+                    TokenEstimates.completion(request, defaultCompletionTokens));
+            if (decision instanceof QuotaService.Rejected rejected) {
+                writeRejection(response, rejected);
+                finish(stats.end(Outcome.RATE_LIMITED, 429));
+                return;
+            }
+            stats.admission = (QuotaService.Allowed) decision;
+        }
+
+        // 4. 调上游。到这里只等到了响应头，响应体还没开始读
         HttpResponse<InputStream> upstream;
         try {
             upstream = upstreamClient.send(upstreamRequest);
@@ -119,30 +170,20 @@ public class ChatCompletionController {
             return;
         }
 
-        // 4. 把响应体翻译后转给客户端。try-with-resources 保证上游连接一定被关闭：
+        // 5. 把响应体翻译后转给客户端。try-with-resources 保证上游连接一定被关闭：
         //    正常读完会关；客户端中途断开时提前关，等于主动掐断上游，不再为没人看的输出付钱
         try (InputStream upstreamBody = upstream.body()) {
             int status = upstream.statusCode();
             if (status != 200) {
                 // 上游报错（限流 429、鉴权 401 等）：状态码透传，错误体翻译成 OpenAI 格式
                 byte[] error = route.adapter().toOpenAiError(status, upstreamBody.readAllBytes());
-                writeJson(response, status, error);
+                ErrorResponses.writeJson(response, status, error);
                 finish(stats.end(Outcome.UPSTREAM_ERROR_STATUS, status));
             } else if (stats.stream) {
                 finish(stats.end(relayStream(upstreamBody, route, response, stats), 200));
             } else {
                 relayWhole(upstreamBody, route, response, stats);
             }
-        }
-    }
-
-    private HttpRequest.Builder buildUpstreamRequest(ResolvedRoute route, ObjectNode request,
-            boolean stream, HttpServletResponse response, RequestStats stats) throws IOException {
-        try {
-            return route.adapter().buildRequest(request, route, stream);
-        } catch (InvalidRequestException e) {
-            badRequest(response, stats, 400, e.getMessage(), null);
-            return null;
         }
     }
 
@@ -158,7 +199,7 @@ public class ChatCompletionController {
             return;
         }
         stats.usage = extractUsage(translated);
-        writeJson(response, 200, translated);
+        ErrorResponses.writeJson(response, 200, translated);
         finish(stats.end(Outcome.OK, 200));
     }
 
@@ -208,6 +249,68 @@ public class ChatCompletionController {
         }
     }
 
+    /**
+     * 请求结束：确定用量 → 算钱 → 结算 Redis 里的预扣 → 异步写用量日志 → 打日志。
+     * 每个请求恰好调用一次（finished 标志 + 外层 finally 保证）。
+     */
+    private void finish(RequestStats stats) {
+        stats.finished = true;
+
+        // 用量：优先用上游返回的真实 usage；没有的话（客户端中途断开、上游被截断），
+        // 输入按请求大小估，输出按收到的内容 chunk 数估（通常一个 chunk 约等于一个 token）
+        int promptTokens = 0;
+        int completionTokens = 0;
+        boolean estimated = false;
+        if (stats.usage != null) {
+            promptTokens = stats.usage.path("prompt_tokens").asInt(0);
+            completionTokens = stats.usage.path("completion_tokens").asInt(0);
+        } else if (stats.outcome.upstreamMayHaveGenerated() && stats.route != null) {
+            promptTokens = stats.promptEstimate;
+            completionTokens = stats.contentChunks;
+            estimated = true;
+        }
+        long costMicros = stats.route == null ? 0
+                : Pricing.costMicros(promptTokens, completionTokens, stats.route.inputPrice(), stats.route.outputPrice());
+
+        if (stats.admission != null) {
+            quotaService.settle(stats.admission, promptTokens + completionTokens, costMicros);
+        }
+        if (stats.key != null) {
+            usageLogWriter.submit(new UsageRecord(stats.requestId, stats.key.id(), stats.key.metered(),
+                    stats.model, stats.route == null ? "-" : stats.route.providerName(), stats.stream,
+                    stats.status, stats.outcome.name(), promptTokens, completionTokens, estimated, costMicros,
+                    stats.ttftMillis() < 0 ? null : (int) stats.ttftMillis(), (int) stats.totalMillis(),
+                    LocalDateTime.now()));
+        }
+        log.info("chat.completions id={} key={} model={} stream={} status={} outcome={} ttft_ms={} total_ms={} "
+                        + "tokens={}+{}{} cost_micros={}",
+                stats.requestId, stats.key == null ? null : stats.key.id(), stats.model, stats.stream,
+                stats.status, stats.outcome, stats.ttftMillis(), stats.totalMillis(),
+                promptTokens, completionTokens, estimated ? "(est)" : "", costMicros);
+    }
+
+    /**
+     * 被限流时的响应，格式和响应头都照着 OpenAI 来，现成的 SDK 能识别并自动退避重试。
+     */
+    private void writeRejection(HttpServletResponse response, QuotaService.Rejected rejected) throws IOException {
+        switch (rejected.reason()) {
+            case REQUESTS, TOKENS -> {
+                boolean requests = rejected.reason() == QuotaService.Reason.REQUESTS;
+                String unit = requests ? "requests" : "tokens";
+                response.setHeader("Retry-After", String.valueOf((rejected.retryAfterMs() + 999) / 1000));
+                response.setHeader("x-ratelimit-limit-" + unit, String.valueOf(rejected.limit()));
+                response.setHeader("x-ratelimit-remaining-" + unit, "0");
+                writeError(response, 429, unit, "Rate limit reached for " + unit + " per minute. Limit: "
+                        + rejected.limit() + ". Please retry after the time in the Retry-After header.",
+                        "rate_limit_exceeded");
+            }
+            case BALANCE -> writeError(response, 429, "insufficient_quota",
+                    "You exceeded your current quota. Remaining balance: $"
+                            + Pricing.microsToUsd(Math.max(0, rejected.limit())).toPlainString(),
+                    "insufficient_quota");
+        }
+    }
+
     /** 有些异常（比如连接被拒绝）message 是 null，这时用异常类名代替 */
     private static String describe(Exception e) {
         return e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
@@ -241,36 +344,33 @@ public class ChatCompletionController {
         errors.write(response, status, type, message, code);
     }
 
-    private static void writeJson(HttpServletResponse response, int status, byte[] body) throws IOException {
-        ErrorResponses.writeJson(response, status, body);
-    }
-
-    private void finish(RequestStats stats) {
-        log.info("chat.completions key={} model={} provider={} stream={} status={} outcome={} ttft_ms={} total_ms={} usage={}",
-                stats.keyId, stats.model, stats.provider, stats.stream, stats.status, stats.outcome,
-                stats.ttftMillis(), stats.totalMillis(), stats.usage);
-    }
-
-    /** 记录单个请求的耗时和用量。P4 接监控时，这些数据会上报成指标。 */
+    /** 单个请求从头到尾的状态：耗时、用量、限流准入信息。 */
     static final class RequestStats {
+        final String requestId = UUID.randomUUID().toString();
         final long startNanos = System.nanoTime();
         long firstTokenNanos = -1;
         long endNanos;
+        boolean finished;
+        ApiKeyInfo key;
+        ResolvedRoute route;
+        QuotaService.Allowed admission;
         String model = "";
-        String provider = "-";
-        Long keyId;
         boolean stream;
         int status;
         Outcome outcome;
         JsonNode usage;
+        int promptEstimate;
+        int contentChunks;
 
         /** data 已经是翻译后的 OpenAI 格式，所以对所有厂商都用同一套判断。 */
         void observeStreamData(String data, ChatCompletionController owner) {
-            // TTFT：第一个带非空内容的 chunk 写给客户端的时间（第一个 chunk 通常只有 role，不算）
-            if (firstTokenNanos < 0 && data.contains("\"content\":\"") && !data.contains("\"content\":\"\"")) {
-                firstTokenNanos = System.nanoTime();
+            // 带非空内容的 chunk：第一个用来算 TTFT，总数用来在没有 usage 时估算输出 token
+            if (data.contains("\"content\":\"") && !data.contains("\"content\":\"\"")) {
+                contentChunks++;
+                if (firstTokenNanos < 0) {
+                    firstTokenNanos = System.nanoTime();
+                }
             }
-            // usage chunk 用于计费
             if (data.contains("\"usage\"")) {
                 JsonNode parsed = owner.extractUsage(data.getBytes(StandardCharsets.UTF_8));
                 if (parsed != null) {
