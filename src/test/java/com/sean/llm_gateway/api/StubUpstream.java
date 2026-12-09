@@ -6,6 +6,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
@@ -31,6 +32,8 @@ class StubUpstream {
     private final HttpServer server;
 
     volatile int status;
+    /** 只对 Anthropic 接口生效的状态码，0 表示和 status 一样。用来测"Anthropic 挂了、OpenAI 正常"的跨协议切换 */
+    volatile int anthropicStatus;
     volatile int streamEvents;
     volatile long eventIntervalMs;
     volatile boolean truncateStream;
@@ -38,6 +41,7 @@ class StubUpstream {
     volatile String lastRequestBody;
     volatile Headers lastHeaders;
     final AtomicBoolean sawClientDisconnect = new AtomicBoolean();
+    final AtomicInteger requestCount = new AtomicInteger();
 
     private StubUpstream(HttpServer server) {
         this.server = server;
@@ -65,6 +69,7 @@ class StubUpstream {
 
     void reset() {
         status = 200;
+        anthropicStatus = 0;
         streamEvents = 3;
         eventIntervalMs = 0;
         truncateStream = false;
@@ -72,6 +77,7 @@ class StubUpstream {
         lastRequestBody = null;
         lastHeaders = null;
         sawClientDisconnect.set(false);
+        requestCount.set(0);
     }
 
     void stop() {
@@ -80,10 +86,12 @@ class StubUpstream {
 
     private void handle(HttpExchange ex, boolean anthropic) {
         try (ex) {
+            requestCount.incrementAndGet();
             lastPath = ex.getRequestURI().getPath();
             lastRequestBody = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             lastHeaders = ex.getRequestHeaders();
             boolean stream = lastRequestBody.replace(" ", "").contains("\"stream\":true");
+            int status = anthropic && anthropicStatus != 0 ? anthropicStatus : this.status;
             if (status != 200) {
                 writeJson(ex, status, anthropic
                         ? "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"

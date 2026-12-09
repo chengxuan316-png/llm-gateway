@@ -16,6 +16,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.sean.llm_gateway.config.GatewayProperties;
+import com.sean.llm_gateway.resilience.RedisGuard;
 
 import jakarta.annotation.PreDestroy;
 import tools.jackson.databind.json.JsonMapper;
@@ -30,7 +31,8 @@ import tools.jackson.databind.json.JsonMapper;
  * - 缓存穿透（拿不存在的 key 反复请求，每次都打到 DB）：把"不存在"也缓存起来（negative cache）
  * - 缓存击穿（热点 key 过期瞬间大量并发一起查 DB）：Caffeine 对同一个 key 只发起一次加载，其他请求等结果
  * - 缓存雪崩（大量 key 同时过期）：Redis 过期时间加随机抖动
- * - Redis 故障：查 Redis 失败就跳过它直接查 MySQL，鉴权不能因为缓存挂了而整体不可用
+ * - Redis 故障：查 Redis 失败就跳过它直接查 MySQL，鉴权不能因为缓存挂了而整体不可用；
+ *   连续失败后 RedisGuard 熔断，直接跳过 Redis，连超时都不用等
  */
 @Component
 public class ApiKeyCache {
@@ -47,6 +49,7 @@ public class ApiKeyCache {
 
     private final ApiKeyMapper mapper;
     private final StringRedisTemplate redis;
+    private final RedisGuard redisGuard;
     private final JsonMapper jsonMapper;
     private final GatewayProperties.KeyCache config;
     private final ExecutorService loaderExecutor = Executors.newVirtualThreadPerTaskExecutor();
@@ -59,10 +62,11 @@ public class ApiKeyCache {
      */
     private final AsyncLoadingCache<String, Optional<ApiKeyInfo>> local;
 
-    public ApiKeyCache(ApiKeyMapper mapper, StringRedisTemplate redis, JsonMapper jsonMapper,
+    public ApiKeyCache(ApiKeyMapper mapper, StringRedisTemplate redis, RedisGuard redisGuard, JsonMapper jsonMapper,
                        GatewayProperties properties) {
         this.mapper = mapper;
         this.redis = redis;
+        this.redisGuard = redisGuard;
         this.jsonMapper = jsonMapper;
         this.config = properties.keyCache();
         this.local = Caffeine.newBuilder()
@@ -88,8 +92,10 @@ public class ApiKeyCache {
     /** key 被禁用或修改后调用：删 Redis，通知所有实例（包括自己）清本地缓存。 */
     public void invalidate(String keyHash) {
         try {
-            redis.delete(REDIS_KEY_PREFIX + keyHash);
-            redis.convertAndSend(INVALIDATE_CHANNEL, keyHash);
+            redisGuard.run(() -> {
+                redis.delete(REDIS_KEY_PREFIX + keyHash);
+                redis.convertAndSend(INVALIDATE_CHANNEL, keyHash);
+            });
         } catch (RuntimeException e) {
             // Redis 挂了：其他实例收不到通知，只能等本地缓存自然过期（最多 localTtl）
             log.warn("could not broadcast key invalidation, other instances will expire it within {}: {}",
@@ -120,7 +126,7 @@ public class ApiKeyCache {
 
     private String readRedis(String keyHash) {
         try {
-            return redis.opsForValue().get(REDIS_KEY_PREFIX + keyHash);
+            return redisGuard.call(() -> redis.opsForValue().get(REDIS_KEY_PREFIX + keyHash));
         } catch (RuntimeException e) {
             log.warn("redis read failed, falling back to MySQL: {}", e.getMessage());
             return null;
@@ -129,12 +135,9 @@ public class ApiKeyCache {
 
     private void writeRedis(String keyHash, Optional<ApiKeyInfo> value) {
         try {
-            if (value.isPresent()) {
-                redis.opsForValue().set(REDIS_KEY_PREFIX + keyHash,
-                        jsonMapper.writeValueAsString(value.get()), withJitter(config.redisTtl()));
-            } else {
-                redis.opsForValue().set(REDIS_KEY_PREFIX + keyHash, NOT_FOUND, config.negativeTtl());
-            }
+            String cached = value.map(jsonMapper::writeValueAsString).orElse(NOT_FOUND);
+            Duration ttl = value.isPresent() ? withJitter(config.redisTtl()) : config.negativeTtl();
+            redisGuard.run(() -> redis.opsForValue().set(REDIS_KEY_PREFIX + keyHash, cached, ttl));
         } catch (RuntimeException e) {
             log.warn("redis write failed, result not cached: {}", e.getMessage());
         }

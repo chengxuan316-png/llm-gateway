@@ -72,6 +72,13 @@
 			<artifactId>caffeine</artifactId>
 		</dependency>
 
+		<!-- 熔断器：上游厂商和 Redis 连续失败时快速失败，不再等超时 -->
+		<dependency>
+			<groupId>io.github.resilience4j</groupId>
+			<artifactId>resilience4j-circuitbreaker</artifactId>
+			<version>2.4.0</version>
+		</dependency>
+
 		<dependency>
 			<groupId>org.projectlombok</groupId>
 			<artifactId>lombok</artifactId>

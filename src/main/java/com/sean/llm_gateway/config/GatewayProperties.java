@@ -2,6 +2,7 @@ package com.sean.llm_gateway.config;
 
 import java.math.BigDecimal;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -16,6 +17,7 @@ import com.sean.llm_gateway.provider.ProviderType;
  * models：对外暴露的模型名 → 由哪个厂商的哪个模型来服务
  * keyCache：虚拟 key 的多级缓存参数
  * quota：限流和计费参数
+ * circuitBreaker：上游熔断参数；maxAttempts：一个请求最多尝试几个上游
  * adminToken：管理接口的口令，不配置就关闭管理接口
  */
 @ConfigurationProperties(prefix = "gateway")
@@ -26,6 +28,8 @@ public record GatewayProperties(
         Map<String, ModelRoute> models,
         @DefaultValue KeyCache keyCache,
         @DefaultValue Quota quota,
+        @DefaultValue CircuitBreaker circuitBreaker,
+        @DefaultValue("3") int maxAttempts,
         String adminToken) {
 
     public GatewayProperties {
@@ -37,12 +41,40 @@ public record GatewayProperties(
     }
 
     /**
-     * @param provider      providers 里的名字
-     * @param upstreamModel 发给厂商的真实模型名；不填就和对外的名字一样
-     * @param inputPrice    输入单价，美元 / 每百万 token；不填表示免费
-     * @param outputPrice   输出单价，美元 / 每百万 token；不填表示免费
+     * 一个对外模型可以由多个上游（target）提供服务，按权重分流，失败时切换到其他上游。
+     * 只有一个上游时，可以用简写：直接写 provider 和 upstream-model，不写 targets。
+     *
+     * @param provider      简写：唯一上游的 provider 名字
+     * @param upstreamModel 简写：发给厂商的真实模型名；不填就和对外的名字一样
+     * @param targets       多个上游
+     * @param inputPrice    对外的输入单价，美元 / 每百万 token；不填表示免费。不管实际由哪个上游服务都按这个收
+     * @param outputPrice   对外的输出单价，美元 / 每百万 token；不填表示免费
      */
-    public record ModelRoute(String provider, String upstreamModel, BigDecimal inputPrice, BigDecimal outputPrice) {
+    public record ModelRoute(String provider, String upstreamModel, List<Target> targets,
+                             BigDecimal inputPrice, BigDecimal outputPrice) {
+    }
+
+    /**
+     * @param weight 流量权重。0 表示只做备用：平时不分流量，其他上游失败时才用
+     */
+    public record Target(String provider, String upstreamModel, @DefaultValue("1") int weight) {
+    }
+
+    /**
+     * 熔断器参数（每个上游 provider 一个熔断器）。
+     *
+     * @param slidingWindowSize    统计最近多少次调用
+     * @param minimumNumberOfCalls 至少调用多少次才开始计算失败率（避免刚启动时一次失败就熔断）
+     * @param failureRateThreshold 失败率达到多少（百分比）就熔断
+     * @param waitInOpenState      熔断后等多久进入半开状态，放少量请求试探上游是否恢复
+     * @param permittedCallsInHalfOpenState 半开状态放多少个试探请求
+     */
+    public record CircuitBreaker(
+            @DefaultValue("20") int slidingWindowSize,
+            @DefaultValue("10") int minimumNumberOfCalls,
+            @DefaultValue("50") float failureRateThreshold,
+            @DefaultValue("30s") Duration waitInOpenState,
+            @DefaultValue("3") int permittedCallsInHalfOpenState) {
     }
 
     /**

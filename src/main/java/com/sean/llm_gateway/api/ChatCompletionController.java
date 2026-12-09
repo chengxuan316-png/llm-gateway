@@ -8,9 +8,12 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,16 +26,19 @@ import com.sean.llm_gateway.config.GatewayProperties;
 import com.sean.llm_gateway.provider.InvalidRequestException;
 import com.sean.llm_gateway.provider.ModelRouter;
 import com.sean.llm_gateway.provider.ResolvedRoute;
+import com.sean.llm_gateway.provider.RoutePlan;
 import com.sean.llm_gateway.provider.StreamTranslator;
 import com.sean.llm_gateway.quota.Pricing;
 import com.sean.llm_gateway.quota.QuotaService;
 import com.sean.llm_gateway.quota.TokenEstimates;
 import com.sean.llm_gateway.quota.UsageLogWriter;
 import com.sean.llm_gateway.quota.UsageRecord;
+import com.sean.llm_gateway.resilience.UpstreamHealth;
 import com.sean.llm_gateway.sse.SseEvent;
 import com.sean.llm_gateway.sse.SseEventReader;
 import com.sean.llm_gateway.upstream.UpstreamClient;
 
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import tools.jackson.core.JacksonException;
@@ -43,8 +49,8 @@ import tools.jackson.databind.node.ObjectNode;
 /**
  * 对外暴露 OpenAI 兼容的 /v1/chat/completions。
  *
- * 处理流程：解析请求 → 按 model 查路由 → 适配器翻译请求 → 限流和预扣费 → 调上游
- *          → 适配器翻译响应 → 写回客户端 → 结算、记用量日志。
+ * 处理流程：解析请求 → 按 model 查路由 → 适配器翻译请求 → 限流和预扣费
+ *          → 按权重和熔断状态依次尝试上游（失败切换）→ 适配器翻译响应 → 写回客户端 → 结算、记用量日志。
  * Controller 只负责这个流程本身，厂商格式差异在适配器里，限流计费在 QuotaService 里。
  *
  * 整个方法是同步阻塞的写法：每个请求跑在自己的虚拟线程上，
@@ -61,18 +67,22 @@ public class ChatCompletionController {
     private final UsageLogWriter usageLogWriter;
     private final JsonMapper jsonMapper;
     private final ErrorResponses errors;
+    private final UpstreamHealth upstreamHealth;
     private final int defaultCompletionTokens;
+    private final int maxAttempts;
 
     public ChatCompletionController(ModelRouter router, UpstreamClient upstreamClient, QuotaService quotaService,
                                     UsageLogWriter usageLogWriter, JsonMapper jsonMapper, ErrorResponses errors,
-                                    GatewayProperties properties) {
+                                    UpstreamHealth upstreamHealth, GatewayProperties properties) {
         this.router = router;
         this.upstreamClient = upstreamClient;
         this.quotaService = quotaService;
         this.usageLogWriter = usageLogWriter;
         this.jsonMapper = jsonMapper;
         this.errors = errors;
+        this.upstreamHealth = upstreamHealth;
         this.defaultCompletionTokens = properties.quota().defaultCompletionTokens();
+        this.maxAttempts = properties.maxAttempts();
     }
 
     /** 一次请求的结局，写进日志和用量表，后面接监控时会变成指标的标签。 */
@@ -121,27 +131,35 @@ public class ChatCompletionController {
             badRequest(response, stats, 400, "'model' is required", null);
             return;
         }
-        Optional<ResolvedRoute> resolved = router.resolve(stats.model);
-        if (resolved.isEmpty()) {
+        Optional<RoutePlan> plan = router.resolve(stats.model);
+        if (plan.isEmpty()) {
             badRequest(response, stats, 404, "The model '" + stats.model + "' does not exist", "model_not_found");
             return;
         }
-        ResolvedRoute route = resolved.get();
-        stats.route = route;
 
-        // 2. 适配器把 OpenAI 格式翻译成上游格式；不支持的功能在这里就拒绝，不浪费一次上游调用
-        HttpRequest.Builder upstreamRequest;
-        try {
-            upstreamRequest = route.adapter().buildRequest(request, route, stats.stream);
-        } catch (InvalidRequestException e) {
-            badRequest(response, stats, 400, e.getMessage(), null);
+        // 2. 确定尝试顺序（按权重），并让每个候选上游的适配器翻译请求。
+        //    某个上游不支持这个请求（比如 Claude 适配器还不支持工具调用）就跳过它，换支持的上游；
+        //    全都不支持才返回 400，而且不浪费任何一次上游调用
+        List<Candidate> candidates = new ArrayList<>();
+        String incompatibleReason = null;
+        for (ResolvedRoute route : plan.get().attemptOrder(ThreadLocalRandom.current())) {
+            try {
+                candidates.add(new Candidate(route, route.adapter().buildRequest(request, route, stats.stream)));
+            } catch (InvalidRequestException e) {
+                incompatibleReason = incompatibleReason == null ? e.getMessage() : incompatibleReason;
+            }
+        }
+        if (candidates.isEmpty()) {
+            badRequest(response, stats, 400, incompatibleReason, null);
             return;
         }
+        stats.route = candidates.get(0).route(); // 单价按对外模型名定，所有候选都一样
 
-        // 3. 限流和预扣费。放在请求翻译之后：格式错误的请求不该占用额度
+        // 3. 限流和预扣费。放在请求翻译之后：格式错误的请求不该占用额度；
+        //    只做一次，和后面切换了几个上游无关
         if (stats.key != null) {
             stats.promptEstimate = TokenEstimates.prompt(body.length);
-            QuotaService.Decision decision = quotaService.admit(stats.key, route, stats.promptEstimate,
+            QuotaService.Decision decision = quotaService.admit(stats.key, stats.route, stats.promptEstimate,
                     TokenEstimates.completion(request, defaultCompletionTokens));
             if (decision instanceof QuotaService.Rejected rejected) {
                 writeRejection(response, rejected);
@@ -151,31 +169,69 @@ public class ChatCompletionController {
             stats.admission = (QuotaService.Allowed) decision;
         }
 
-        // 4. 调上游。到这里只等到了响应头，响应体还没开始读
-        HttpResponse<InputStream> upstream;
-        try {
-            upstream = upstreamClient.send(upstreamRequest);
-        } catch (HttpTimeoutException e) {
-            writeError(response, 504, "upstream_timeout", "Upstream did not respond in time", null);
-            finish(stats.end(Outcome.UPSTREAM_TIMEOUT, 504));
-            return;
-        } catch (IOException e) {
-            writeError(response, 502, "upstream_unavailable", "Cannot reach upstream: " + describe(e), null);
-            finish(stats.end(Outcome.UPSTREAM_UNAVAILABLE, 502));
-            return;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            writeError(response, 503, "service_unavailable", "Gateway is shutting down", null);
-            finish(stats.end(Outcome.UPSTREAM_UNAVAILABLE, 503));
+        // 4. 依次尝试候选上游，直到拿到一个"可以交给客户端"的响应。
+        //    失败切换只发生在这里：此时还没有往客户端写过任何字节，换一个上游客户端完全感知不到。
+        //    一旦开始往客户端写流式内容，就再也不能切换了（否则客户端会收到两段拼起来的回答，也会重复计费）
+        HttpResponse<InputStream> upstream = null;
+        Attempt last = Attempt.NONE;
+        for (Candidate candidate : candidates) {
+            if (stats.attempts >= maxAttempts) {
+                break;
+            }
+            CircuitBreaker breaker = upstreamHealth.breaker(candidate.route().providerName());
+            if (!breaker.tryAcquirePermission()) {
+                continue; // 这个上游已熔断：直接跳过，不白等超时
+            }
+            stats.attempts++;
+            long started = System.nanoTime();
+            try {
+                HttpResponse<InputStream> response0 = upstreamClient.send(candidate.request());
+                int status = response0.statusCode();
+                if (isRetryable(status)) {
+                    // 上游自身的问题（限流、过载、5xx）：记为失败，读出错误体留着，换下一个上游
+                    byte[] errorBody;
+                    try (InputStream in = response0.body()) {
+                        errorBody = in.readAllBytes();
+                    }
+                    breaker.onError(System.nanoTime() - started, TimeUnit.NANOSECONDS,
+                            new UpstreamStatusException(status));
+                    last = Attempt.errorStatus(candidate.route(), status, errorBody);
+                    log.warn("upstream '{}' returned {}, trying next", candidate.route().providerName(), status);
+                    continue;
+                }
+                // 200 或客户端错误（400/401/404）：客户端错误是请求本身的问题，换上游也没用，不算上游失败
+                breaker.onSuccess(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+                upstream = response0;
+                stats.route = candidate.route();
+                break;
+            } catch (HttpTimeoutException e) {
+                breaker.onError(System.nanoTime() - started, TimeUnit.NANOSECONDS, e);
+                last = Attempt.TIMEOUT;
+                log.warn("upstream '{}' timed out, trying next", candidate.route().providerName());
+            } catch (IOException e) {
+                breaker.onError(System.nanoTime() - started, TimeUnit.NANOSECONDS, e);
+                last = Attempt.unavailable(describe(e));
+                log.warn("upstream '{}' unreachable ({}), trying next", candidate.route().providerName(), describe(e));
+            } catch (InterruptedException e) {
+                breaker.releasePermission();
+                Thread.currentThread().interrupt();
+                writeError(response, 503, "service_unavailable", "Gateway is shutting down", null);
+                finish(stats.end(Outcome.UPSTREAM_UNAVAILABLE, 503));
+                return;
+            }
+        }
+        if (upstream == null) {
+            writeLastFailure(response, stats, last);
             return;
         }
+        ResolvedRoute route = stats.route;
 
         // 5. 把响应体翻译后转给客户端。try-with-resources 保证上游连接一定被关闭：
         //    正常读完会关；客户端中途断开时提前关，等于主动掐断上游，不再为没人看的输出付钱
         try (InputStream upstreamBody = upstream.body()) {
             int status = upstream.statusCode();
             if (status != 200) {
-                // 上游报错（限流 429、鉴权 401 等）：状态码透传，错误体翻译成 OpenAI 格式
+                // 到这里只剩客户端错误（400 参数错、401 厂商 key 无效等）：状态码透传，错误体翻译成 OpenAI 格式
                 byte[] error = route.adapter().toOpenAiError(status, upstreamBody.readAllBytes());
                 ErrorResponses.writeJson(response, status, error);
                 finish(stats.end(Outcome.UPSTREAM_ERROR_STATUS, status));
@@ -282,9 +338,10 @@ public class ChatCompletionController {
                     stats.ttftMillis() < 0 ? null : (int) stats.ttftMillis(), (int) stats.totalMillis(),
                     LocalDateTime.now()));
         }
-        log.info("chat.completions id={} key={} model={} stream={} status={} outcome={} ttft_ms={} total_ms={} "
-                        + "tokens={}+{}{} cost_micros={}",
-                stats.requestId, stats.key == null ? null : stats.key.id(), stats.model, stats.stream,
+        log.info("chat.completions id={} key={} model={} provider={} attempts={} stream={} status={} outcome={} "
+                        + "ttft_ms={} total_ms={} tokens={}+{}{} cost_micros={}",
+                stats.requestId, stats.key == null ? null : stats.key.id(), stats.model,
+                stats.route == null ? "-" : stats.route.providerName(), stats.attempts, stats.stream,
                 stats.status, stats.outcome, stats.ttftMillis(), stats.totalMillis(),
                 promptTokens, completionTokens, estimated ? "(est)" : "", costMicros);
     }
@@ -308,6 +365,62 @@ public class ChatCompletionController {
                     "You exceeded your current quota. Remaining balance: $"
                             + Pricing.microsToUsd(Math.max(0, rejected.limit())).toPlainString(),
                     "insufficient_quota");
+        }
+    }
+
+    /** 一个候选上游，以及已经翻译好的请求。 */
+    private record Candidate(ResolvedRoute route, HttpRequest.Builder request) {
+    }
+
+    /** 最近一次失败的尝试是什么情况，所有上游都失败时据此决定返回什么。 */
+    private record Attempt(String kind, ResolvedRoute route, int status, byte[] body, String detail) {
+        static final Attempt NONE = new Attempt("none", null, 0, null, null);
+        static final Attempt TIMEOUT = new Attempt("timeout", null, 0, null, null);
+
+        static Attempt errorStatus(ResolvedRoute route, int status, byte[] body) {
+            return new Attempt("status", route, status, body, null);
+        }
+
+        static Attempt unavailable(String detail) {
+            return new Attempt("unavailable", null, 0, null, detail);
+        }
+    }
+
+    /** 熔断器需要一个异常对象来记录"上游返回了错误状态码"这种失败。 */
+    static final class UpstreamStatusException extends RuntimeException {
+        UpstreamStatusException(int status) {
+            super("upstream returned HTTP " + status, null, false, false);
+        }
+    }
+
+    /** 值得换个上游重试的状态码：限流（429）、过载（529，Anthropic）和各种 5xx。 */
+    static boolean isRetryable(int status) {
+        return status == 429 || status >= 500;
+    }
+
+    /** 所有候选上游都失败了：返回最后一次失败的情况。 */
+    private void writeLastFailure(HttpServletResponse response, RequestStats stats, Attempt last) throws IOException {
+        switch (last.kind()) {
+            case "status" -> {
+                // 上游的错误状态码和错误信息原样透传（翻译成 OpenAI 格式），让客户端知道真实原因
+                ErrorResponses.writeJson(response, last.status(),
+                        last.route().adapter().toOpenAiError(last.status(), last.body()));
+                finish(stats.end(Outcome.UPSTREAM_ERROR_STATUS, last.status()));
+            }
+            case "timeout" -> {
+                writeError(response, 504, "upstream_timeout", "Upstream did not respond in time", null);
+                finish(stats.end(Outcome.UPSTREAM_TIMEOUT, 504));
+            }
+            case "unavailable" -> {
+                writeError(response, 502, "upstream_unavailable", "Cannot reach upstream: " + last.detail(), null);
+                finish(stats.end(Outcome.UPSTREAM_UNAVAILABLE, 502));
+            }
+            default -> {
+                // 一次都没尝试：所有上游都处于熔断状态。快速失败，不让请求挂着等
+                writeError(response, 503, "upstream_unavailable",
+                        "All upstreams for this model are temporarily unavailable", "circuit_open");
+                finish(stats.end(Outcome.UPSTREAM_UNAVAILABLE, 503));
+            }
         }
     }
 
@@ -361,6 +474,7 @@ public class ChatCompletionController {
         JsonNode usage;
         int promptEstimate;
         int contentChunks;
+        int attempts;
 
         /** data 已经是翻译后的 OpenAI 格式，所以对所有厂商都用同一套判断。 */
         void observeStreamData(String data, ChatCompletionController owner) {

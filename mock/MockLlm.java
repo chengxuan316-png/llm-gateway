@@ -6,6 +6,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
 
@@ -16,6 +17,8 @@ import java.util.regex.Pattern;
  *
  * 运行：java mock/MockLlm.java
  * 调参：java -Dttft=500 -Dinterval=100 -Dtokens=50 mock/MockLlm.java
+ * 故障注入：java -Dfail-rate=0.5 mock/MockLlm.java   （50% 的请求返回 500，用来演示熔断和失败切换）
+ * 起第二个：java -Dport=9001 mock/MockLlm.java
  */
 public class MockLlm {
 
@@ -24,6 +27,7 @@ public class MockLlm {
     static final int INTERVAL_MS = Integer.getInteger("interval", 50); // 每个 token 之间的间隔（ITL）
     static final int TOKENS = Integer.getInteger("tokens", 20);        // 一共输出多少个 token
     static final int PROMPT_TOKENS = 10;                               // 简化：输入 token 数写死
+    static final double FAIL_RATE = Double.parseDouble(System.getProperty("fail-rate", "0")); // 返回 500 的概率
 
     // 简化：不引入 JSON 库，用正则判断请求里是不是 "stream": true
     static final Pattern STREAM_TRUE = Pattern.compile("\"stream\"\\s*:\\s*true");
@@ -35,8 +39,8 @@ public class MockLlm {
         // 每个请求一个虚拟线程，mock 自己不能成为压测瓶颈
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         server.start();
-        System.out.printf("Mock LLM listening on :%d  ttft=%dms interval=%dms tokens=%d%n",
-                PORT, TTFT_MS, INTERVAL_MS, TOKENS);
+        System.out.printf("Mock LLM listening on :%d  ttft=%dms interval=%dms tokens=%d fail-rate=%.2f%n",
+                PORT, TTFT_MS, INTERVAL_MS, TOKENS, FAIL_RATE);
     }
 
     static void handle(HttpExchange ex, boolean anthropic) {
@@ -47,6 +51,17 @@ public class MockLlm {
             }
             String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             boolean stream = STREAM_TRUE.matcher(body).find();
+            if (ThreadLocalRandom.current().nextDouble() < FAIL_RATE) {
+                byte[] error = (anthropic
+                        ? "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Injected failure\"}}"
+                        : "{\"error\":{\"message\":\"Injected failure\",\"type\":\"server_error\",\"code\":null}}")
+                        .getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(500, error.length);
+                ex.getResponseBody().write(error);
+                System.out.println("injected failure");
+                return;
+            }
 
             sleep(TTFT_MS); // 模拟模型"思考"，也就是首 token 之前的等待
             if (anthropic) {

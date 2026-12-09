@@ -16,6 +16,7 @@ import com.sean.llm_gateway.auth.ApiKeyInfo;
 import com.sean.llm_gateway.auth.ApiKeyMapper;
 import com.sean.llm_gateway.config.GatewayProperties;
 import com.sean.llm_gateway.provider.ResolvedRoute;
+import com.sean.llm_gateway.resilience.RedisGuard;
 
 /**
  * 限流和计费的准入与结算。
@@ -40,11 +41,14 @@ public class QuotaService {
     private static final RedisScript<Long> SETTLE = script("scripts/settle.lua", Long.class);
 
     private final StringRedisTemplate redis;
+    private final RedisGuard redisGuard;
     private final ApiKeyMapper keyMapper;
     private final long windowMillis;
 
-    public QuotaService(StringRedisTemplate redis, ApiKeyMapper keyMapper, GatewayProperties properties) {
+    public QuotaService(StringRedisTemplate redis, RedisGuard redisGuard, ApiKeyMapper keyMapper,
+                        GatewayProperties properties) {
         this.redis = redis;
+        this.redisGuard = redisGuard;
         this.keyMapper = keyMapper;
         this.windowMillis = properties.quota().window().toMillis();
     }
@@ -124,8 +128,8 @@ public class QuotaService {
         long tokenDelta = (long) actualTokens - a.reservedTokens();
         long refund = a.metered() ? a.reservedCost() - actualCost : 0;
         try {
-            redis.execute(SETTLE, List.of(a.tpmKey(), balanceKey(a.keyId())),
-                    String.valueOf(tokenDelta), String.valueOf(refund));
+            redisGuard.call(() -> redis.execute(SETTLE, List.of(a.tpmKey(), balanceKey(a.keyId())),
+                    String.valueOf(tokenDelta), String.valueOf(refund)));
         } catch (RuntimeException e) {
             log.warn("quota settle failed for key {}: {}", a.keyId(), e.getMessage());
         }
@@ -134,18 +138,18 @@ public class QuotaService {
     /** 充值或改为计费后调用：删掉 Redis 里的余额，下次请求时从数据库重新加载。 */
     public void resetBalance(long keyId) {
         try {
-            redis.delete(balanceKey(keyId));
+            redisGuard.call(() -> redis.delete(balanceKey(keyId)));
         } catch (RuntimeException e) {
             log.warn("could not reset cached balance for key {}: {}", keyId, e.getMessage());
         }
     }
 
     private List<?> runAdmit(List<String> keys, long nowMillis, ApiKeyInfo key, int tokens, long cost) {
-        return redis.execute(ADMIT, keys,
+        return redisGuard.call(() -> redis.execute(ADMIT, keys,
                 String.valueOf(nowMillis), String.valueOf(windowMillis),
                 String.valueOf(key.rpmLimit() == null ? -1 : key.rpmLimit()),
                 String.valueOf(key.tpmLimit() == null ? -1 : key.tpmLimit()),
-                String.valueOf(tokens), String.valueOf(cost), key.metered() ? "1" : "0");
+                String.valueOf(tokens), String.valueOf(cost), key.metered() ? "1" : "0"));
     }
 
     /** @return false 表示数据库里这个 key 不计费 */
@@ -155,7 +159,8 @@ public class QuotaService {
             return false;
         }
         // SETNX：多个请求同时发现余额缺失时，只有第一个写入生效，避免互相覆盖
-        redis.opsForValue().setIfAbsent(balanceKey(keyId), String.valueOf(entity.getBalanceMicros()));
+        redisGuard.call(() -> redis.opsForValue().setIfAbsent(balanceKey(keyId),
+                String.valueOf(entity.getBalanceMicros())));
         return true;
     }
 

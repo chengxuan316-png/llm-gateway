@@ -15,6 +15,7 @@ import org.springframework.test.context.DynamicPropertySource;
 
 import com.sean.llm_gateway.TestcontainersConfiguration;
 import com.sean.llm_gateway.auth.ApiKeyService;
+import com.sean.llm_gateway.resilience.UpstreamHealth;
 
 import tools.jackson.databind.json.JsonMapper;
 
@@ -25,6 +26,9 @@ import tools.jackson.databind.json.JsonMapper;
  * 对外模型名：
  *   gpt-test    → OpenAI 协议，上游模型名 upstream-gpt，单价：输入 1 微美元/token，输出 2 微美元/token
  *   claude-test → Anthropic 协议，上游模型名 upstream-claude
+ *   ha-test     → 主上游 upstream（OpenAI 协议），备用上游 backup（权重 0）
+ *   cross-test  → 主上游 upstream 的 Anthropic 接口，备用是 upstream 的 OpenAI 接口（跨协议切换）
+ * 熔断参数调小了：最近 4 次里失败一半就熔断，方便测试。
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Import(TestcontainersConfiguration.class)
@@ -32,6 +36,7 @@ abstract class GatewayTestSupport {
 
     static final String ADMIN_TOKEN = "test-admin-token";
     static final StubUpstream upstream = StubUpstream.start();
+    static final StubUpstream backup = StubUpstream.start();
 
     @DynamicPropertySource
     static void gatewayProperties(DynamicPropertyRegistry registry) {
@@ -49,6 +54,20 @@ abstract class GatewayTestSupport {
         registry.add("gateway.models.claude-test.provider", () -> "stub-anthropic");
         registry.add("gateway.models.claude-test.upstream-model", () -> "upstream-claude");
         registry.add("gateway.admin-token", () -> ADMIN_TOKEN);
+
+        registry.add("gateway.providers.stub-backup.type", () -> "openai");
+        registry.add("gateway.providers.stub-backup.base-url", () -> backup.rootUrl() + "/v1");
+        registry.add("gateway.models.ha-test.targets[0].provider", () -> "stub-openai");
+        registry.add("gateway.models.ha-test.targets[0].weight", () -> "1");
+        registry.add("gateway.models.ha-test.targets[1].provider", () -> "stub-backup");
+        registry.add("gateway.models.ha-test.targets[1].weight", () -> "0");
+        registry.add("gateway.models.cross-test.targets[0].provider", () -> "stub-anthropic");
+        registry.add("gateway.models.cross-test.targets[0].weight", () -> "1");
+        registry.add("gateway.models.cross-test.targets[1].provider", () -> "stub-openai");
+        registry.add("gateway.models.cross-test.targets[1].weight", () -> "0");
+        registry.add("gateway.circuit-breaker.sliding-window-size", () -> "4");
+        registry.add("gateway.circuit-breaker.minimum-number-of-calls", () -> "4");
+        registry.add("gateway.circuit-breaker.wait-in-open-state", () -> "60s");
     }
 
     @Value("${local.server.port}")
@@ -56,6 +75,9 @@ abstract class GatewayTestSupport {
 
     @Autowired
     ApiKeyService apiKeyService;
+
+    @Autowired
+    UpstreamHealth upstreamHealth;
 
     /** 本测试类用的有效 key */
     String apiKey;
@@ -66,6 +88,8 @@ abstract class GatewayTestSupport {
     @BeforeEach
     void resetUpstreamAndEnsureKey() {
         upstream.reset();
+        backup.reset();
+        upstreamHealth.resetAll(); // 熔断状态不能从上一个测试带过来
         if (apiKey == null) {
             apiKey = apiKeyService.create(getClass().getSimpleName(), null).key();
         }

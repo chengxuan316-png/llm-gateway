@@ -24,6 +24,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
 import com.sean.llm_gateway.config.GatewayProperties;
+import com.sean.llm_gateway.resilience.RedisGuard;
 
 import tools.jackson.databind.json.JsonMapper;
 
@@ -40,11 +41,11 @@ class ApiKeyCacheTests {
             new GatewayProperties.KeyCache(java.time.Duration.ofSeconds(30), 1000,
                     java.time.Duration.ofMinutes(10), java.time.Duration.ofSeconds(60)),
             new GatewayProperties.Quota(java.time.Duration.ofSeconds(60), 1024, 100, 10,
-                    java.time.Duration.ofSeconds(1)), null);
+                    java.time.Duration.ofSeconds(1)), null, 3, null);
 
     private ApiKeyCache newCache() {
         when(redis.opsForValue()).thenReturn(values);
-        return new ApiKeyCache(mapper, redis, JsonMapper.builder().build(), properties);
+        return new ApiKeyCache(mapper, redis, new RedisGuard(), JsonMapper.builder().build(), properties);
     }
 
     private static ApiKeyEntity entity(long id) {
@@ -66,6 +67,26 @@ class ApiKeyCacheTests {
         Optional<ApiKeyInfo> found = cache.find("hash-1");
 
         assertThat(found).map(ApiKeyInfo::id).contains(1L); // Redis 挂了，照样从 MySQL 查到
+    }
+
+    @Test
+    void redisCircuitBreakerStopsWaitingOnADeadRedis() {
+        ApiKeyCache cache = newCache();
+        java.util.concurrent.atomic.AtomicInteger redisCalls = new java.util.concurrent.atomic.AtomicInteger();
+        when(values.get(anyString())).thenAnswer(invocation -> {
+            redisCalls.incrementAndGet();
+            throw new RedisConnectionFailureException("timed out"); // 真实情况下每次要先等 200ms 超时
+        });
+        org.mockito.Mockito.doThrow(new RedisConnectionFailureException("down"))
+                .when(values).set(anyString(), anyString(), any(java.time.Duration.class));
+        when(mapper.selectOne(any())).thenReturn(entity(1));
+
+        for (int i = 0; i < 50; i++) {
+            assertThat(cache.find("hash-" + i)).isPresent(); // 每次都能从 MySQL 查到
+        }
+
+        // 熔断前只真正调用了几次 Redis，之后 RedisGuard 直接跳过，不再等超时
+        assertThat(redisCalls.get()).isLessThan(10);
     }
 
     @Test

@@ -38,6 +38,15 @@ gateway:
     usage-batch-size: 500           # 用量日志每批最多写多少条
     usage-flush-interval: 1s        # 不满一批时最长多久写一次
 
+  # 一个请求最多尝试几个上游（失败切换）
+  max-attempts: 3
+  # 上游熔断：最近 20 次调用里失败率超过 50%（至少 10 次）就熔断 30 秒
+  circuit-breaker:
+    sliding-window-size: 20
+    minimum-number-of-calls: 10
+    failure-rate-threshold: 50
+    wait-in-open-state: 30s
+
   # 建立 TCP 连接的超时
   connect-timeout: 5s
   # 等上游返回响应头的超时（推理模型首 token 可能很慢，给宽一点）
@@ -49,6 +58,9 @@ gateway:
     mock-openai:
       type: openai
       base-url: ${MOCK_BASE_URL:http://localhost:9000}/v1
+    mock-openai-backup:             # 第二个 mock：java -Dport=9001 mock/MockLlm.java
+      type: openai
+      base-url: ${MOCK_BACKUP_BASE_URL:http://localhost:9001}/v1
     mock-anthropic:
       type: anthropic
       base-url: ${MOCK_BASE_URL:http://localhost:9000}
@@ -67,6 +79,16 @@ gateway:
     mock-gpt:
       provider: mock-openai
       upstream-model: mock-llm
+      input-price: 0.15
+      output-price: 0.60
+    mock-gpt-ha:                    # 高可用演示：主上游失败或熔断时自动切到备用
+      targets:
+        - provider: mock-openai
+          upstream-model: mock-llm
+          weight: 1
+        - provider: mock-openai-backup  # weight 0：平时不接流量，只做备用
+          upstream-model: mock-llm
+          weight: 0
       input-price: 0.15
       output-price: 0.60
     mock-claude:
