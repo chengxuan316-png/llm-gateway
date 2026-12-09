@@ -82,7 +82,8 @@ class ChatCompletionProxyTests extends GatewayTestSupport {
     @Test
     void modelsEndpointListsConfiguredModels() throws Exception {
         HttpResponse<String> response = client.send(
-                HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/v1/models")).build(),
+                HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/v1/models"))
+                        .header("Authorization", "Bearer " + apiKey).build(),
                 HttpResponse.BodyHandlers.ofString());
 
         assertThat(response.statusCode()).isEqualTo(200);

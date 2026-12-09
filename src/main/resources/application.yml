@@ -7,8 +7,29 @@ spring:
   threads:
     virtual:
       enabled: true
+  # 本地开发：先 docker compose up -d 启动 MySQL 和 Redis
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/llm_gateway
+    username: ${MYSQL_USER:gateway}
+    password: ${MYSQL_PASSWORD:gateway}
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      # Redis 慢了就降级去查 MySQL，不能让一个缓存拖住所有请求
+      timeout: 200ms
+      connect-timeout: 1s
 
 gateway:
+  # 管理接口（创建/禁用 key）的口令。不设置就关闭管理接口
+  admin-token: ${GATEWAY_ADMIN_TOKEN:}
+
+  # 虚拟 key 的缓存：本机 Caffeine → Redis → MySQL
+  key-cache:
+    local-ttl: 30s
+    redis-ttl: 10m
+    negative-ttl: 60s
+
   # 建立 TCP 连接的超时
   connect-timeout: 5s
   # 等上游返回响应头的超时（推理模型首 token 可能很慢，给宽一点）

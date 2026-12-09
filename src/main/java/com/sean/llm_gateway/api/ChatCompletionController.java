@@ -15,6 +15,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.sean.llm_gateway.auth.ApiKeyAuthFilter;
+import com.sean.llm_gateway.auth.ApiKeyInfo;
 import com.sean.llm_gateway.provider.InvalidRequestException;
 import com.sean.llm_gateway.provider.ModelRouter;
 import com.sean.llm_gateway.provider.ResolvedRoute;
@@ -47,11 +49,14 @@ public class ChatCompletionController {
     private final ModelRouter router;
     private final UpstreamClient upstreamClient;
     private final JsonMapper jsonMapper;
+    private final ErrorResponses errors;
 
-    public ChatCompletionController(ModelRouter router, UpstreamClient upstreamClient, JsonMapper jsonMapper) {
+    public ChatCompletionController(ModelRouter router, UpstreamClient upstreamClient, JsonMapper jsonMapper,
+                                    ErrorResponses errors) {
         this.router = router;
         this.upstreamClient = upstreamClient;
         this.jsonMapper = jsonMapper;
+        this.errors = errors;
     }
 
     /** 一次请求的结局，写进日志，后面接监控时会变成指标的标签。 */
@@ -62,6 +67,10 @@ public class ChatCompletionController {
     @PostMapping("/v1/chat/completions")
     public void chatCompletions(HttpServletRequest httpRequest, HttpServletResponse response) throws IOException {
         RequestStats stats = new RequestStats();
+        // 鉴权过滤器已经校验过 key，这里只取出来记日志（后面限流、计费也按它来）
+        if (httpRequest.getAttribute(ApiKeyAuthFilter.ATTRIBUTE) instanceof ApiKeyInfo key) {
+            stats.keyId = key.id();
+        }
         // 直接读原始字节，不走 @RequestBody：curl -d 默认发表单类型，会被当成表单参数解析掉
         byte[] body = httpRequest.getInputStream().readAllBytes();
 
@@ -229,28 +238,16 @@ public class ChatCompletionController {
 
     private void writeError(HttpServletResponse response, int status, String type,
                             String message, String code) throws IOException {
-        // 错误体沿用 OpenAI 的格式，这样客户端 SDK 能正常解析
-        ObjectNode root = jsonMapper.createObjectNode();
-        ObjectNode error = root.putObject("error");
-        error.put("message", message);
-        error.put("type", type);
-        if (code == null) {
-            error.putNull("code");
-        } else {
-            error.put("code", code);
-        }
-        writeJson(response, status, jsonMapper.writeValueAsBytes(root));
+        errors.write(response, status, type, message, code);
     }
 
     private static void writeJson(HttpServletResponse response, int status, byte[] body) throws IOException {
-        response.setStatus(status);
-        response.setContentType("application/json");
-        response.getOutputStream().write(body);
+        ErrorResponses.writeJson(response, status, body);
     }
 
     private void finish(RequestStats stats) {
-        log.info("chat.completions model={} provider={} stream={} status={} outcome={} ttft_ms={} total_ms={} usage={}",
-                stats.model, stats.provider, stats.stream, stats.status, stats.outcome,
+        log.info("chat.completions key={} model={} provider={} stream={} status={} outcome={} ttft_ms={} total_ms={} usage={}",
+                stats.keyId, stats.model, stats.provider, stats.stream, stats.status, stats.outcome,
                 stats.ttftMillis(), stats.totalMillis(), stats.usage);
     }
 
@@ -261,6 +258,7 @@ public class ChatCompletionController {
         long endNanos;
         String model = "";
         String provider = "-";
+        Long keyId;
         boolean stream;
         int status;
         Outcome outcome;

@@ -1,0 +1,27 @@
+package com.sean.llm_gateway.auth;
+
+import java.time.LocalDateTime;
+
+import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableId;
+import com.baomidou.mybatisplus.annotation.TableName;
+
+import lombok.Data;
+
+/** api_keys 表的一行。字段名的驼峰和下划线由 MyBatis-Plus 自动转换。 */
+@Data
+@TableName("api_keys")
+public class ApiKeyEntity {
+
+    public static final String ACTIVE = "ACTIVE";
+    public static final String DISABLED = "DISABLED";
+
+    @TableId(type = IdType.AUTO)
+    private Long id;
+    private String name;
+    private String keyHash;
+    private String keyPrefix;
+    private String status;
+    private LocalDateTime createdAt;
+    private LocalDateTime expiresAt;
+}
