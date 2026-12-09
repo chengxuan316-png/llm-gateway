@@ -1,6 +1,21 @@
 server:
   port: 8080
+
 spring:
+  application:
+    name: llm-gateway
   threads:
     virtual:
       enabled: true
+
+gateway:
+  upstream:
+    # 上游地址包含 /v1，网关在后面拼 /chat/completions
+    # 本地开发指向 mock；接真上游时用环境变量覆盖，例如 https://api.deepseek.com/v1
+    base-url: ${UPSTREAM_BASE_URL:http://localhost:9000/v1}
+    # 真实厂商的 key 只放在网关这里，从环境变量读，绝不写进代码或提交到 git
+    api-key: ${UPSTREAM_API_KEY:}
+    # 建立 TCP 连接的超时
+    connect-timeout: 5s
+    # 等上游返回响应头的超时（推理模型首 token 可能很慢，给宽一点）
+    first-byte-timeout: 60s
