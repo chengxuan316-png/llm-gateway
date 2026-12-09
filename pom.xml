@@ -11,8 +11,8 @@
 	<groupId>co.sean</groupId>
 	<artifactId>llm-gateway</artifactId>
 	<version>0.0.1-SNAPSHOT</version>
-	<name/>
-	<description/>
+	<name>llm-gateway</name>
+	<description>OpenAI-compatible LLM API gateway: auth, rate limiting, billing, routing, failover, observability</description>
 	<url/>
 	<licenses>
 		<license/>

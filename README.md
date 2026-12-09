@@ -1,0 +1,126 @@
+# LLM Gateway
+
+一个面向大模型 API 的网关：对外提供 **OpenAI 兼容接口**，对内统一接入 OpenAI、Claude、DeepSeek 等厂商，负责**鉴权、限流、计费、路由、熔断与失败切换、监控**。
+
+Java 21 · Spring Boot 4 · **虚拟线程** · MySQL · Redis（Lua）· Caffeine · Resilience4j · Prometheus / Grafana · Testcontainers
+
+## 核心数据
+
+约 10 秒的流式长响应，800 并发，同一份代码只切换 `spring.threads.virtual.enabled`（[完整压测报告](docs/benchmark.md)）：
+
+| | 平台线程（Tomcat 200） | 虚拟线程 |
+|---|---|---|
+| 吞吐量 | 18.5 req/s | **73.8 req/s（4 倍）** |
+| 首 token 延迟 P99 | 32.9 s | **0.64 s** |
+| JVM 线程数 | 235 | **35** |
+
+![benchmark](docs/benchmark.png)
+
+- **网关自身开销**：鉴权 + 限流 + 计费 + 格式转换整条链路，首 token 延迟只增加约 10ms
+- **限流准确**：50 个并发请求打 RPM=20 的 key，恰好放行 20 个；Redis 与 MySQL 的余额完全一致
+- **高可用**：主上游注入 50% 故障，40 个请求全部成功；10 次调用后熔断，之后不再请求故障上游
+- **Redis 故障**：鉴权和限流自动降级；熔断后不再等超时，单请求延迟从 0.7s 回到 0.14s
+
+## 架构
+
+```mermaid
+flowchart LR
+    C["客户端<br/>OpenAI SDK / curl"] -->|"Bearer sk-gw-…"| AUTH
+
+    subgraph GW["LLM Gateway（每个请求一个虚拟线程）"]
+        AUTH["鉴权 Filter"] --> QUOTA["限流 + 预扣费<br/>Redis Lua 原子脚本"]
+        QUOTA --> ROUTE["路由：权重 + 熔断<br/>首字节前失败切换"]
+        ROUTE --> OA["OpenAI 适配器<br/>（透传）"]
+        ROUTE --> AN["Anthropic 适配器<br/>（双向格式转换）"]
+        USAGE["用量日志<br/>内存队列 + 批量写"]
+        MET["Micrometer 指标"]
+    end
+
+    AUTH <-.->|"三级缓存"| KEYS[("Caffeine → Redis → MySQL<br/>虚拟 key")]
+    OA --> P1["OpenAI / DeepSeek / …"]
+    AN --> P2["Claude"]
+    USAGE --> DB[("MySQL<br/>usage_logs + 余额")]
+    MET -.->|"/actuator/prometheus"| MON["Prometheus → Grafana"]
+```
+
+一个请求的生命周期：
+
+1. **鉴权**：`sk-gw-` 开头的虚拟 key，SHA-256 后按 Caffeine → Redis → MySQL 三级查询；禁用时通过 Redis 发布订阅让所有实例立即失效
+2. **路由**：按模型名找到候选上游，按权重随机选首选，其余作为备用；不支持该请求的上游（如 Claude 不支持工具调用）直接跳过
+3. **限流 + 预扣费**：一个 Lua 脚本原子地检查 RPM、TPM（滑动窗口）和余额，按 `max_tokens` 预占
+4. **调上游**：429 / 5xx / 连接失败时切换下一个上游，**只在首字节写给客户端之前**；熔断的上游直接跳过
+5. **转发**：适配器把上游的 SSE 事件逐个翻译成 OpenAI 格式，每个事件立即 flush；客户端断开时立刻取消上游请求
+6. **结算**：按真实 usage 退补预扣的 TPM 和费用；用量日志异步批量写库，与扣余额在同一个事务里
+
+## 功能
+
+| 模块 | 能力 |
+|---|---|
+| 协议 | `POST /v1/chat/completions`（流式 / 非流式）、`GET /v1/models`；OpenAI ⇄ Anthropic 双向转换，含流式事件 |
+| 鉴权 | 虚拟 key（只存哈希）、过期时间、禁用即时生效；缓存穿透、击穿、雪崩防护 |
+| 限流 | 每个 key 的 RPM 和 TPM，Redis 滑动窗口计数器；429 响应头与 OpenAI 一致 |
+| 计费 | 每个模型的输入 / 输出单价；预扣 + 结算；BigDecimal 计算、微美元存储；中途断开按已输出部分计费 |
+| 路由 | 多上游加权分流、备用上游（权重 0）、跨协议失败切换 |
+| 容错 | 每个上游和 Redis 各一个熔断器；Redis 故障时鉴权、限流降级 |
+| 观测 | Prometheus 指标（QPS、延迟与 TTFT 直方图、token、费用、失败切换、熔断状态）+ 自动配置的 Grafana 看板 |
+| 管理 | 创建 / 禁用 key、改限额、充值、查用量、查看与重置熔断器 |
+
+## 快速开始
+
+需要 JDK 21+ 和 Docker。
+
+```bash
+docker compose up -d                       # MySQL + Redis
+java mock/MockLlm.java                     # 终端 1：模拟大模型（OpenAI 和 Claude 两种协议）
+GATEWAY_ADMIN_TOKEN=dev-admin ./mvnw spring-boot:run    # 终端 2：网关
+
+# 创建一个 key：每分钟 60 个请求，余额 5 美元（明文 key 只返回这一次）
+curl localhost:8080/admin/keys -H 'X-Admin-Token: dev-admin' -H 'Content-Type: application/json' \
+  -d '{"name":"demo","rpmLimit":60,"balanceUsd":5}'
+
+# 用 OpenAI 格式调用；mock-claude 会被转换成 Claude 协议发给上游
+curl -N localhost:8080/v1/chat/completions -H 'Authorization: Bearer <key>' \
+  -d '{"model":"mock-claude","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+```
+
+接真实厂商：设置 `DEEPSEEK_API_KEY` 或 `ANTHROPIC_API_KEY`，调用模型 `deepseek-flash` 或 `claude-haiku`。
+
+更多：
+
+- 监控：`docker compose --profile monitoring up -d`，打开 http://localhost:3000 （[说明](docs/monitoring.md)）
+- 失败切换演示：`java -Dfail-rate=0.5 mock/MockLlm.java` 加上 `java -Dport=9001 mock/MockLlm.java`，调用 `mock-gpt-ha`
+- 压测：`bench/run-benchmark.sh virtual && bench/run-benchmark.sh platform`（[报告](docs/benchmark.md)）
+
+## 测试
+
+```bash
+./mvnw test    # 59 个测试，Testcontainers 自动起真实的 MySQL 和 Redis
+```
+
+端到端测试真的启动网关，对接一个可编程的假上游，覆盖：流式转发顺序、客户端断开时取消上游、截断的流不补 `[DONE]`、OpenAI ⇄ Claude 转换、限流滑动窗口（精确控制时间）、预扣与退款、用量日志与余额一致、失败切换与熔断、缓存击穿时数据库只查一次、Redis 故障降级、指标标签基数。
+
+## 目录
+
+```
+src/main/java/com/sean/llm_gateway/
+├── api/          对外接口，请求处理流程
+├── provider/     路由和协议适配器（OpenAI / Anthropic）
+├── auth/         虚拟 key 与三级缓存
+├── quota/        限流、计费、用量日志
+├── resilience/   上游和 Redis 熔断器
+├── sse/          SSE 解析
+├── upstream/     上游 HTTP 客户端
+├── metrics/      Prometheus 指标
+└── admin/        管理接口
+src/main/resources/scripts/   限流和结算的 Lua 脚本
+mock/      模拟大模型（JDK 单文件，支持故障注入）
+bench/     压测工具和脚本
+docs/      压测报告、监控说明
+```
+
+## 设计取舍
+
+- **虚拟线程而不是 WebFlux**：LLM 请求是长时间等待的 IO 密集型负载，虚拟线程用同步写法就能获得和响应式相当的并发能力，代码好写、好调试。注意 JDK 21 中 `synchronized` 内阻塞会 pin 住 carrier 线程，所以 key 缓存用了 Caffeine 的异步加载。
+- **失败放行 vs 失败拒绝**：Redis 故障时限流选择放行（可用性优先，钱照样记在数据库里）；而鉴权在 Redis 和 MySQL 都不可用时选择拒绝（安全优先）。
+- **最终一致**：数据库余额由用量日志批量同步；key 禁用在多实例间最晚 30 秒生效（Redis 不可用时）。
+- **已知不足**：用量日志的内存队列在进程被强杀时会丢数据，生产环境可换成 Kafka；流式响应中途断开不计入熔断统计；工具调用和图片输入暂不支持转换为 Claude 格式。
