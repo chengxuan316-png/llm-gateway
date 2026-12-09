@@ -1,0 +1,9 @@
+# Prometheus 每 5 秒从网关拉一次指标。网关跑在宿主机上（./mvnw spring-boot:run），
+# 容器里用 host.docker.internal 访问宿主机
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: llm-gateway
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ['host.docker.internal:8080']

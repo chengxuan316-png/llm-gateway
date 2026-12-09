@@ -12,6 +12,8 @@ import com.sean.llm_gateway.config.GatewayProperties;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.github.resilience4j.micrometer.tagged.TaggedCircuitBreakerMetrics;
+import io.micrometer.core.instrument.MeterRegistry;
 
 /**
  * 每个上游 provider 一个熔断器。
@@ -29,7 +31,7 @@ public class UpstreamHealth {
 
     private final CircuitBreakerRegistry registry;
 
-    public UpstreamHealth(GatewayProperties properties) {
+    public UpstreamHealth(GatewayProperties properties, MeterRegistry meters) {
         GatewayProperties.CircuitBreaker c = properties.circuitBreaker();
         this.registry = CircuitBreakerRegistry.of(CircuitBreakerConfig.custom()
                 .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED)
@@ -40,6 +42,8 @@ public class UpstreamHealth {
                 .permittedNumberOfCallsInHalfOpenState(c.permittedCallsInHalfOpenState())
                 .automaticTransitionFromOpenToHalfOpenEnabled(false) // 有请求来时才检查是否该进入半开，不需要后台线程
                 .build());
+        // 熔断器状态、失败率等指标自动暴露给 Prometheus（resilience4j_circuitbreaker_state 等）
+        TaggedCircuitBreakerMetrics.ofCircuitBreakerRegistry(registry).bindTo(meters);
         // 每个新建的熔断器都挂上状态变化日志：线上排查时能看到某个上游什么时候熔断、什么时候恢复
         registry.getEventPublisher().onEntryAdded(added -> {
             CircuitBreaker breaker = added.getAddedEntry();

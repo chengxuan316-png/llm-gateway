@@ -5,10 +5,14 @@ import java.util.function.Supplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.github.resilience4j.micrometer.tagged.TaggedCircuitBreakerMetrics;
+import io.micrometer.core.instrument.MeterRegistry;
 
 /**
  * Redis 的熔断器。所有 Redis 调用都包在这里面。
@@ -24,21 +28,26 @@ public class RedisGuard {
 
     private final CircuitBreaker breaker;
 
+    /** 单元测试用：不注册指标。 */
     public RedisGuard() {
-        this(CircuitBreakerConfig.custom()
+        this(null);
+    }
+
+    @Autowired
+    public RedisGuard(MeterRegistry meters) {
+        CircuitBreakerRegistry registry = CircuitBreakerRegistry.of(CircuitBreakerConfig.custom()
                 .slidingWindowSize(10)
                 .minimumNumberOfCalls(5)
                 .failureRateThreshold(50)
                 .waitDurationInOpenState(Duration.ofSeconds(10))
                 .permittedNumberOfCallsInHalfOpenState(2)
                 .build());
-    }
-
-    /** 测试时可以传入更小的参数。 */
-    public RedisGuard(CircuitBreakerConfig config) {
-        this.breaker = CircuitBreaker.of("redis", config);
+        this.breaker = registry.circuitBreaker("redis");
         breaker.getEventPublisher().onStateTransition(event ->
                 log.warn("redis circuit breaker: {}", event.getStateTransition()));
+        if (meters != null) {
+            TaggedCircuitBreakerMetrics.ofCircuitBreakerRegistry(registry).bindTo(meters);
+        }
     }
 
     /**

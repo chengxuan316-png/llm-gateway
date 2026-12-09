@@ -1,5 +1,8 @@
 server:
   port: 8080
+  tomcat:
+    mbeanregistry:
+      enabled: true   # 暴露 Tomcat 线程池指标（tomcat_threads_busy_threads），压测对比平台线程时要看
 
 spring:
   application:
@@ -20,6 +23,13 @@ spring:
       # Redis 慢了就降级去查 MySQL，不能让一个缓存拖住所有请求
       timeout: 200ms
       connect-timeout: 1s
+
+# 监控：/actuator/prometheus 给 Prometheus 抓取。生产环境要限制只有内网能访问
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
 
 gateway:
   # 管理接口（创建/禁用 key）的口令。不设置就关闭管理接口

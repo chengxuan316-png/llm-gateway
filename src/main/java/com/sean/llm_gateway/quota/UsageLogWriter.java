@@ -14,6 +14,9 @@ import org.springframework.stereotype.Component;
 
 import com.sean.llm_gateway.config.GatewayProperties;
 
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 
@@ -43,11 +46,14 @@ public class UsageLogWriter {
     private volatile boolean running = true;
     private Thread worker;
 
-    public UsageLogWriter(UsageLogRepository repository, GatewayProperties properties) {
+    public UsageLogWriter(UsageLogRepository repository, GatewayProperties properties, MeterRegistry meters) {
         this.repository = repository;
         this.queue = new ArrayBlockingQueue<>(properties.quota().usageQueueCapacity());
         this.batchSize = properties.quota().usageBatchSize();
         this.flushInterval = properties.quota().usageFlushInterval();
+        // 队列积压说明写库跟不上；丢弃数 > 0 就该告警，因为丢的是计费数据
+        Gauge.builder("gateway.usage.queue.size", queue, BlockingQueue::size).register(meters);
+        Gauge.builder("gateway.usage.dropped", dropped, AtomicLong::get).register(meters);
     }
 
     @PostConstruct

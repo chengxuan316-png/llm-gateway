@@ -33,7 +33,12 @@ public class MockLlm {
     static final Pattern STREAM_TRUE = Pattern.compile("\"stream\"\\s*:\\s*true");
 
     public static void main(String[] args) throws IOException {
-        HttpServer server = HttpServer.create(new InetSocketAddress(PORT), 0);
+        // JDK HttpServer 默认最多保留 200 个空闲长连接，多出来的会被悄悄关掉。
+        // 高并发压测时，客户端（网关）会复用到这些已关闭的连接，报 "header parser received no bytes"。
+        // 必须在创建 HttpServer 之前设置
+        System.setProperty("sun.net.httpserver.maxIdleConnections", "20000");
+        // 第二个参数是 TCP 的 accept 队列长度（backlog），0 表示用系统默认值（通常只有 50）
+        HttpServer server = HttpServer.create(new InetSocketAddress(PORT), 4096);
         server.createContext("/v1/chat/completions", ex -> handle(ex, false));
         server.createContext("/v1/messages", ex -> handle(ex, true));
         // 每个请求一个虚拟线程，mock 自己不能成为压测瓶颈

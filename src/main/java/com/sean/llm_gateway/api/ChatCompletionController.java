@@ -7,6 +7,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,6 +24,7 @@ import org.springframework.web.bind.annotation.RestController;
 import com.sean.llm_gateway.auth.ApiKeyAuthFilter;
 import com.sean.llm_gateway.auth.ApiKeyInfo;
 import com.sean.llm_gateway.config.GatewayProperties;
+import com.sean.llm_gateway.metrics.GatewayMetrics;
 import com.sean.llm_gateway.provider.InvalidRequestException;
 import com.sean.llm_gateway.provider.ModelRouter;
 import com.sean.llm_gateway.provider.ResolvedRoute;
@@ -68,12 +70,14 @@ public class ChatCompletionController {
     private final JsonMapper jsonMapper;
     private final ErrorResponses errors;
     private final UpstreamHealth upstreamHealth;
+    private final GatewayMetrics metrics;
     private final int defaultCompletionTokens;
     private final int maxAttempts;
 
     public ChatCompletionController(ModelRouter router, UpstreamClient upstreamClient, QuotaService quotaService,
                                     UsageLogWriter usageLogWriter, JsonMapper jsonMapper, ErrorResponses errors,
-                                    UpstreamHealth upstreamHealth, GatewayProperties properties) {
+                                    UpstreamHealth upstreamHealth, GatewayMetrics metrics,
+                                    GatewayProperties properties) {
         this.router = router;
         this.upstreamClient = upstreamClient;
         this.quotaService = quotaService;
@@ -81,6 +85,7 @@ public class ChatCompletionController {
         this.jsonMapper = jsonMapper;
         this.errors = errors;
         this.upstreamHealth = upstreamHealth;
+        this.metrics = metrics;
         this.defaultCompletionTokens = properties.quota().defaultCompletionTokens();
         this.maxAttempts = properties.maxAttempts();
     }
@@ -100,6 +105,7 @@ public class ChatCompletionController {
     public void chatCompletions(HttpServletRequest httpRequest, HttpServletResponse response) throws IOException {
         RequestStats stats = new RequestStats();
         response.setHeader("X-Request-Id", stats.requestId); // 用户报问题时带上它，就能在日志里定位到这个请求
+        metrics.requestStarted();
         try {
             handle(httpRequest, response, stats);
         } finally {
@@ -107,6 +113,7 @@ public class ChatCompletionController {
             if (!stats.finished) {
                 finish(stats.end(Outcome.INTERNAL_ERROR, 500));
             }
+            metrics.requestFinished();
         }
     }
 
@@ -338,6 +345,14 @@ public class ChatCompletionController {
                     stats.ttftMillis() < 0 ? null : (int) stats.ttftMillis(), (int) stats.totalMillis(),
                     LocalDateTime.now()));
         }
+        // 指标的 model 标签只用配置里的模型名：客户端乱填的名字不能进标签，否则时间序列数量会失控
+        metrics.record(new GatewayMetrics.Sample(
+                stats.route == null ? "unknown" : stats.route.alias(),
+                stats.route == null ? "-" : stats.route.providerName(),
+                stats.stream, stats.outcome.name(), stats.status,
+                Duration.ofNanos(stats.endNanos - stats.startNanos),
+                stats.firstTokenNanos < 0 ? null : Duration.ofNanos(stats.firstTokenNanos - stats.startNanos),
+                promptTokens, completionTokens, costMicros, stats.attempts > 1));
         log.info("chat.completions id={} key={} model={} provider={} attempts={} stream={} status={} outcome={} "
                         + "ttft_ms={} total_ms={} tokens={}+{}{} cost_micros={}",
                 stats.requestId, stats.key == null ? null : stats.key.id(), stats.model,
