@@ -9,13 +9,39 @@ spring:
       enabled: true
 
 gateway:
-  upstream:
-    # 上游地址包含 /v1，网关在后面拼 /chat/completions
-    # 本地开发指向 mock；接真上游时用环境变量覆盖，例如 https://api.deepseek.com/v1
-    base-url: ${UPSTREAM_BASE_URL:http://localhost:9000/v1}
-    # 真实厂商的 key 只放在网关这里，从环境变量读，绝不写进代码或提交到 git
-    api-key: ${UPSTREAM_API_KEY:}
-    # 建立 TCP 连接的超时
-    connect-timeout: 5s
-    # 等上游返回响应头的超时（推理模型首 token 可能很慢，给宽一点）
-    first-byte-timeout: 60s
+  # 建立 TCP 连接的超时
+  connect-timeout: 5s
+  # 等上游返回响应头的超时（推理模型首 token 可能很慢，给宽一点）
+  first-byte-timeout: 60s
+
+  # 上游厂商。type 决定用哪个适配器：openai（OpenAI 及兼容厂商）或 anthropic
+  # 真实厂商的 key 只从环境变量读，绝不写进代码或提交到 git
+  providers:
+    mock-openai:
+      type: openai
+      base-url: ${MOCK_BASE_URL:http://localhost:9000}/v1
+    mock-anthropic:
+      type: anthropic
+      base-url: ${MOCK_BASE_URL:http://localhost:9000}
+    deepseek:
+      type: openai
+      base-url: https://api.deepseek.com
+      api-key: ${DEEPSEEK_API_KEY:}
+    anthropic:
+      type: anthropic
+      base-url: https://api.anthropic.com
+      api-key: ${ANTHROPIC_API_KEY:}
+
+  # 对外的模型名 → 由哪个厂商的哪个模型服务。客户端只认左边的名字，换厂商只改这里
+  models:
+    mock-gpt:
+      provider: mock-openai
+      upstream-model: mock-llm
+    mock-claude:
+      provider: mock-anthropic
+      upstream-model: mock-claude
+    deepseek-flash:
+      provider: deepseek
+    claude-haiku:
+      provider: anthropic
+      upstream-model: claude-haiku-5-5

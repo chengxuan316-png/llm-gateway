@@ -15,7 +15,7 @@ import org.springframework.boot.test.context.SpringBootTest;
  * 上游完全连不上（端口 1 上没有服务）时，网关应该返回 502 和 OpenAI 格式的错误。
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = "gateway.upstream.base-url=http://127.0.0.1:1/v1")
+        properties = "gateway.providers.mock-openai.base-url=http://127.0.0.1:1/v1")
 class UpstreamUnavailableTests {
 
     @Value("${local.server.port}")
@@ -26,7 +26,7 @@ class UpstreamUnavailableTests {
         HttpResponse<String> response = HttpClient.newHttpClient().send(
                 HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/v1/chat/completions"))
                         .header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString("{\"model\":\"m\"}"))
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"model\":\"mock-gpt\"}"))
                         .build(),
                 HttpResponse.BodyHandlers.ofString());
 

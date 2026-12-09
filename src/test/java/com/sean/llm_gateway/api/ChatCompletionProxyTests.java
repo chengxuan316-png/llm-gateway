@@ -6,66 +6,36 @@ import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
 
 import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.json.JsonMapper;
 
 /**
- * 端到端测试：真的启动网关（随机端口），指向一个假上游，用真实的 HTTP 请求验证转发行为。
+ * 通用转发行为，用 OpenAI 协议的上游来测：透传、流式、错误、路由、客户端断开。
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-class ChatCompletionProxyTests {
-
-    static final StubUpstream upstream = StubUpstream.start();
-
-    @DynamicPropertySource
-    static void upstreamProperties(DynamicPropertyRegistry registry) {
-        registry.add("gateway.upstream.base-url", upstream::baseUrl);
-        registry.add("gateway.upstream.api-key", () -> "sk-upstream-secret");
-    }
-
-    @AfterAll
-    static void stopUpstream() {
-        upstream.stop();
-    }
-
-    @Value("${local.server.port}")
-    int port;
-
-    final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
-    final JsonMapper json = JsonMapper.builder().build();
-
-    @BeforeEach
-    void resetUpstream() {
-        upstream.reset();
-    }
+class ChatCompletionProxyTests extends GatewayTestSupport {
 
     @Test
-    void nonStreamResponseIsRelayedAndUpstreamKeyIsAttached() throws Exception {
-        HttpResponse<String> response = post("{\"model\":\"m\",\"messages\":[]}");
+    void nonStreamResponseIsRelayedWithUpstreamModelAndKey() throws Exception {
+        HttpResponse<String> response = post("{\"model\":\"gpt-test\",\"messages\":[]}");
 
         assertThat(response.statusCode()).isEqualTo(200);
-        assertThat(response.body()).isEqualTo(StubUpstream.NON_STREAM_BODY);
-        assertThat(upstream.lastAuthorization).isEqualTo("Bearer sk-upstream-secret");
-        assertThat(json.readTree(upstream.lastRequestBody).has("stream_options")).isFalse();
+        assertThat(response.body()).isEqualTo(StubUpstream.OPENAI_BODY);
+        assertThat(upstream.lastPath).isEqualTo("/v1/chat/completions");
+        assertThat(upstream.lastHeaders.getFirst("Authorization")).isEqualTo("Bearer sk-openai-secret");
+        JsonNode sent = json.readTree(upstream.lastRequestBody);
+        assertThat(sent.get("model").asString()).isEqualTo("upstream-gpt"); // 对外名字被换成了上游的真实模型名
+        assertThat(sent.has("stream_options")).isFalse();
     }
 
     @Test
     void streamEventsAreRelayedInOrderAndUsageIsRequested() throws Exception {
         HttpResponse<String> response =
-                post("{\"model\":\"m\",\"stream\":true,\"stream_options\":{\"foo\":1}}");
+                post("{\"model\":\"gpt-test\",\"stream\":true,\"stream_options\":{\"foo\":1}}");
 
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.headers().firstValue("Content-Type")).hasValueSatisfying(
@@ -85,7 +55,7 @@ class ChatCompletionProxyTests {
     void upstreamErrorStatusAndBodyArePassedThrough() throws Exception {
         upstream.status = 429;
 
-        HttpResponse<String> response = post("{\"model\":\"m\"}");
+        HttpResponse<String> response = post("{\"model\":\"gpt-test\"}");
 
         assertThat(response.statusCode()).isEqualTo(429);
         assertThat(response.body()).contains("rate_limit_error");
@@ -101,11 +71,30 @@ class ChatCompletionProxyTests {
     }
 
     @Test
+    void unknownModelReturns404WithoutCallingUpstream() throws Exception {
+        HttpResponse<String> response = post("{\"model\":\"gpt-9\",\"messages\":[]}");
+
+        assertThat(response.statusCode()).isEqualTo(404);
+        assertThat(response.body()).contains("model_not_found");
+        assertThat(upstream.lastRequestBody).isNull();
+    }
+
+    @Test
+    void modelsEndpointListsConfiguredModels() throws Exception {
+        HttpResponse<String> response = client.send(
+                HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/v1/models")).build(),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains("\"gpt-test\"").contains("\"claude-test\"");
+    }
+
+    @Test
     void clientDisconnectMidStreamCancelsUpstream() throws Exception {
         upstream.streamEvents = 500;
         upstream.eventIntervalMs = 20; // 完整流要 10 秒
 
-        HttpResponse<InputStream> response = client.send(request("{\"model\":\"m\",\"stream\":true}"),
+        HttpResponse<InputStream> response = client.send(request("{\"model\":\"gpt-test\",\"stream\":true}"),
                 HttpResponse.BodyHandlers.ofInputStream());
         try (InputStream in = response.body()) {
             BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
@@ -120,14 +109,13 @@ class ChatCompletionProxyTests {
         assertThat(upstream.sawClientDisconnect).isTrue();
     }
 
-    private HttpResponse<String> post(String body) throws Exception {
-        return client.send(request(body), HttpResponse.BodyHandlers.ofString());
-    }
+    @Test
+    void truncatedUpstreamStreamIsNotTerminatedWithDone() throws Exception {
+        upstream.truncateStream = true;
 
-    private HttpRequest request(String body) {
-        return HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/v1/chat/completions"))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(body))
-                .build();
+        HttpResponse<String> response = post("{\"model\":\"gpt-test\",\"stream\":true}");
+
+        // 上游没发 [DONE] 就断了，网关不能替它补一个 [DONE]，否则客户端会以为回答是完整的
+        assertThat(response.body()).contains("tok2").doesNotContain("[DONE]");
     }
 }

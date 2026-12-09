@@ -7,26 +7,36 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 /**
- * 测试用的假上游：行为可以在每个测试里调整，并记录下网关发来的请求，方便断言。
+ * 测试用的假上游，同时提供 OpenAI（/v1/chat/completions）和 Anthropic（/v1/messages）两种接口。
+ * 行为可以在每个测试里调整，并记录下网关发来的请求，方便断言。
  */
 class StubUpstream {
 
-    static final String NON_STREAM_BODY = """
+    static final String OPENAI_BODY = """
             {"id":"chatcmpl-1","object":"chat.completion","model":"stub",\
             "choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],\
             "usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}""";
+
+    static final String ANTHROPIC_BODY = """
+            {"id":"msg_1","type":"message","role":"assistant","model":"claude-x",\
+            "content":[{"type":"text","text":"Hello"},{"type":"text","text":" world"}],\
+            "stop_reason":"max_tokens","stop_sequence":null,\
+            "usage":{"input_tokens":7,"cache_read_input_tokens":5,"output_tokens":2}}""";
 
     private final HttpServer server;
 
     volatile int status;
     volatile int streamEvents;
     volatile long eventIntervalMs;
+    volatile boolean truncateStream;
+    volatile String lastPath;
     volatile String lastRequestBody;
-    volatile String lastAuthorization;
+    volatile Headers lastHeaders;
     final AtomicBoolean sawClientDisconnect = new AtomicBoolean();
 
     private StubUpstream(HttpServer server) {
@@ -39,7 +49,8 @@ class StubUpstream {
             HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
             StubUpstream stub = new StubUpstream(server);
-            server.createContext("/v1/chat/completions", stub::handle);
+            server.createContext("/v1/chat/completions", ex -> stub.handle(ex, false));
+            server.createContext("/v1/messages", ex -> stub.handle(ex, true));
             server.start();
             return stub;
         } catch (IOException e) {
@@ -47,16 +58,19 @@ class StubUpstream {
         }
     }
 
-    String baseUrl() {
-        return "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";
+    /** 不带 /v1 的根地址：OpenAI 类型的 provider 要自己在后面加 /v1 */
+    String rootUrl() {
+        return "http://127.0.0.1:" + server.getAddress().getPort();
     }
 
     void reset() {
         status = 200;
         streamEvents = 3;
         eventIntervalMs = 0;
+        truncateStream = false;
+        lastPath = null;
         lastRequestBody = null;
-        lastAuthorization = null;
+        lastHeaders = null;
         sawClientDisconnect.set(false);
     }
 
@@ -64,24 +78,22 @@ class StubUpstream {
         server.stop(0);
     }
 
-    private void handle(HttpExchange ex) {
+    private void handle(HttpExchange ex, boolean anthropic) {
         try (ex) {
+            lastPath = ex.getRequestURI().getPath();
             lastRequestBody = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            lastAuthorization = ex.getRequestHeaders().getFirst("Authorization");
+            lastHeaders = ex.getRequestHeaders();
+            boolean stream = lastRequestBody.replace(" ", "").contains("\"stream\":true");
             if (status != 200) {
-                byte[] error = """
-                        {"error":{"message":"Rate limit reached","type":"rate_limit_error","code":null}}"""
-                        .getBytes(StandardCharsets.UTF_8);
-                ex.getResponseHeaders().set("Content-Type", "application/json");
-                ex.sendResponseHeaders(status, error.length);
-                ex.getResponseBody().write(error);
-            } else if (lastRequestBody.replace(" ", "").contains("\"stream\":true")) {
-                stream(ex);
+                writeJson(ex, status, anthropic
+                        ? "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"
+                        : "{\"error\":{\"message\":\"Rate limit reached\",\"type\":\"rate_limit_error\",\"code\":null}}");
+            } else if (stream && anthropic) {
+                anthropicStream(ex);
+            } else if (stream) {
+                openAiStream(ex);
             } else {
-                byte[] bytes = NON_STREAM_BODY.getBytes(StandardCharsets.UTF_8);
-                ex.getResponseHeaders().set("Content-Type", "application/json");
-                ex.sendResponseHeaders(200, bytes.length);
-                ex.getResponseBody().write(bytes);
+                writeJson(ex, 200, anthropic ? ANTHROPIC_BODY : OPENAI_BODY);
             }
         } catch (IOException e) {
             sawClientDisconnect.set(true);
@@ -90,23 +102,62 @@ class StubUpstream {
         }
     }
 
-    private void stream(HttpExchange ex) throws IOException, InterruptedException {
-        ex.getResponseHeaders().set("Content-Type", "text/event-stream");
-        ex.sendResponseHeaders(200, 0);
-        OutputStream out = ex.getResponseBody();
+    private void openAiStream(HttpExchange ex) throws IOException, InterruptedException {
+        OutputStream out = startSse(ex);
         for (int i = 0; i < streamEvents; i++) {
-            if (eventIntervalMs > 0) {
-                Thread.sleep(eventIntervalMs);
-            }
-            write(out, "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tok" + i + "\"}}]}");
+            pause();
+            write(out, null, "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tok" + i + "\"}}]}");
         }
-        write(out, "{\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":"
+        write(out, null, "{\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":"
                 + streamEvents + ",\"total_tokens\":" + (3 + streamEvents) + "}}");
-        write(out, "[DONE]");
+        if (!truncateStream) {
+            write(out, null, "[DONE]");
+        }
     }
 
-    private static void write(OutputStream out, String data) throws IOException {
-        out.write(("data: " + data + "\n\n").getBytes(StandardCharsets.UTF_8));
+    private void anthropicStream(HttpExchange ex) throws IOException, InterruptedException {
+        OutputStream out = startSse(ex);
+        write(out, "message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"type\":\"message\","
+                + "\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}");
+        write(out, "content_block_start",
+                "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}");
+        write(out, "ping", "{\"type\":\"ping\"}");
+        for (int i = 0; i < streamEvents; i++) {
+            pause();
+            write(out, "content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,"
+                    + "\"delta\":{\"type\":\"text_delta\",\"text\":\"tok" + i + "\"}}");
+        }
+        if (truncateStream) {
+            return; // 模拟上游中途断掉：没有 message_delta 和 message_stop
+        }
+        write(out, "content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}");
+        write(out, "message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},"
+                + "\"usage\":{\"output_tokens\":" + streamEvents + "}}");
+        write(out, "message_stop", "{\"type\":\"message_stop\"}");
+    }
+
+    private void pause() throws InterruptedException {
+        if (eventIntervalMs > 0) {
+            Thread.sleep(eventIntervalMs);
+        }
+    }
+
+    private static OutputStream startSse(HttpExchange ex) throws IOException {
+        ex.getResponseHeaders().set("Content-Type", "text/event-stream");
+        ex.sendResponseHeaders(200, 0);
+        return ex.getResponseBody();
+    }
+
+    private static void writeJson(HttpExchange ex, int status, String json) throws IOException {
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "application/json");
+        ex.sendResponseHeaders(status, bytes.length);
+        ex.getResponseBody().write(bytes);
+    }
+
+    private static void write(OutputStream out, String event, String data) throws IOException {
+        String frame = (event == null ? "" : "event: " + event + "\n") + "data: " + data + "\n\n";
+        out.write(frame.getBytes(StandardCharsets.UTF_8));
         out.flush();
     }
 }
