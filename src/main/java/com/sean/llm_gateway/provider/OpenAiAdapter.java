@@ -15,7 +15,8 @@ import tools.jackson.databind.node.ObjectNode;
 
 /**
  * OpenAI 协议的上游（OpenAI 本身、DeepSeek 等兼容厂商）：格式本来就一致，基本原样透传。
- * 只做两件事：把模型名换成上游的真实模型名；流式请求要求上游返回 usage。
+ * 只做三件事：把模型名换成上游的真实模型名；流式请求要求上游返回 usage；
+ * 按上游的要求统一输出上限的字段名（max_tokens / max_completion_tokens）。
  */
 @Component
 public class OpenAiAdapter implements ProviderAdapter {
@@ -33,6 +34,18 @@ public class OpenAiAdapter implements ProviderAdapter {
 
     @Override
     public HttpRequest.Builder buildRequest(ObjectNode openAiRequest, ResolvedRoute route, boolean stream) {
+        ObjectNode request = upstreamBody(openAiRequest, route, stream);
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(route.provider().baseUrl() + "/chat/completions"))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(jsonMapper.writeValueAsBytes(request)));
+        if (StringUtils.hasText(route.provider().apiKey())) {
+            builder.header("Authorization", "Bearer " + route.provider().apiKey());
+        }
+        return builder;
+    }
+
+    /** 发给上游的请求体。单独拿出来方便测试。 */
+    ObjectNode upstreamBody(ObjectNode openAiRequest, ResolvedRoute route, boolean stream) {
         ObjectNode request = openAiRequest.deepCopy();
         request.put("model", route.upstreamModel());
         if (stream) {
@@ -42,13 +55,17 @@ public class OpenAiAdapter implements ProviderAdapter {
             ObjectNode options = existing instanceof ObjectNode o ? o : request.putObject("stream_options");
             options.put("include_usage", true);
         }
-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(route.provider().baseUrl() + "/chat/completions"))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofByteArray(jsonMapper.writeValueAsBytes(request)));
-        if (StringUtils.hasText(route.provider().apiKey())) {
-            builder.header("Authorization", "Bearer " + route.provider().apiKey());
+        String limitField = route.provider().maxTokensField();
+        if (StringUtils.hasText(limitField)) {
+            // 同一个意思两个名字：客户端传哪个都行，改写成这个上游认的那个（OpenAI 新模型收到 max_tokens 会直接 400）
+            JsonNode limit = request.has("max_completion_tokens") ? request.get("max_completion_tokens") : request.get("max_tokens");
+            request.remove("max_tokens");
+            request.remove("max_completion_tokens");
+            if (limit != null && !limit.isNull()) {
+                request.set(limitField, limit);
+            }
         }
-        return builder;
+        return request;
     }
 
     @Override

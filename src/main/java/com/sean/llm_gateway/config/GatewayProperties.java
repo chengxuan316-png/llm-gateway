@@ -39,7 +39,12 @@ public record GatewayProperties(
         models = models == null ? Map.of() : Map.copyOf(models);
     }
 
-    public record Provider(ProviderType type, String baseUrl, String apiKey) {
+    /**
+     * @param maxTokensField 这个上游用哪个字段名表示"最多输出多少 token"。OpenAI 新模型只认 max_completion_tokens、
+     *                       拒绝 max_tokens，DeepSeek 等兼容厂商用 max_tokens。配置了就把客户端传的任意一个改写成它；
+     *                       不配置就原样透传
+     */
+    public record Provider(ProviderType type, String baseUrl, String apiKey, String maxTokensField) {
     }
 
     /**
