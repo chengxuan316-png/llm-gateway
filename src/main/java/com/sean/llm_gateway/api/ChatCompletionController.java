@@ -180,6 +180,7 @@ public class ChatCompletionController {
         //    失败切换只发生在这里：此时还没有往客户端写过任何字节，换一个上游客户端完全感知不到。
         //    一旦开始往客户端写流式内容，就再也不能切换了（否则客户端会收到两段拼起来的回答，也会重复计费）
         HttpResponse<InputStream> upstream = null;
+        PrimedStream primed = null;
         Attempt last = Attempt.NONE;
         for (Candidate candidate : candidates) {
             if (stats.attempts >= maxAttempts) {
@@ -205,6 +206,21 @@ public class ChatCompletionController {
                     last = Attempt.errorStatus(candidate.route(), status, errorBody);
                     log.warn("upstream '{}' returned {}, trying next", candidate.route().providerName(), status);
                     continue;
+                }
+                if (stats.stream && status == 200) {
+                    // 流式的切换边界不是"收到 200"，而是"给客户端写出第一个有效事件"。
+                    // 上游可能先回 200、在吐出第一个字之前就断开：这时客户端什么都还没收到，完全可以换下一个上游。
+                    // 所以先读到第一个有效事件（有文字或工具调用）为止，暂存起来，读到了才算选定这个上游
+                    PrimedStream attempt = prime(response0, candidate.route());
+                    if (attempt == null) {
+                        breaker.onError(System.nanoTime() - started, TimeUnit.NANOSECONDS,
+                                new UpstreamStatusException(200));
+                        last = Attempt.unavailable("stream ended before its first event");
+                        log.warn("upstream '{}' stream ended before its first event, trying next",
+                                candidate.route().providerName());
+                        continue;
+                    }
+                    primed = attempt;
                 }
                 // 200 或客户端错误（400/401/404）：客户端错误是请求本身的问题，换上游也没用，不算上游失败
                 breaker.onSuccess(System.nanoTime() - started, TimeUnit.NANOSECONDS);
@@ -243,7 +259,7 @@ public class ChatCompletionController {
                 ErrorResponses.writeJson(response, status, error);
                 finish(stats.end(Outcome.UPSTREAM_ERROR_STATUS, status));
             } else if (stats.stream) {
-                finish(stats.end(relayStream(upstreamBody, route, response, stats), 200));
+                finish(stats.end(relayStream(primed, response, stats), 200));
             } else {
                 relayWhole(upstreamBody, route, response, stats);
             }
@@ -266,24 +282,89 @@ public class ChatCompletionController {
         finish(stats.end(Outcome.OK, 200));
     }
 
+    /** 一个已经读到第一个有效事件的上游流：读取器、翻译器，以及还没写给客户端的事件。 */
+    private record PrimedStream(SseEventReader reader, StreamTranslator translator, List<String> pending,
+                                boolean complete) {
+    }
+
     /**
-     * 流式：一个一个读上游的 SSE 事件，交给翻译器转成 OpenAI 格式，每处理完一个事件就 flush。
+     * 读上游的流，直到第一个"有效事件"：带文字或工具调用的 chunk。之前的事件（只有 role 的开场 chunk 等）
+     * 先暂存，不写给客户端。
+     *
+     * @return 读到了有效事件，或流正常结束（空回答也算正常）；流在那之前断开或被截断则返回 null，可以换上游
+     */
+    private PrimedStream prime(HttpResponse<InputStream> upstream, ResolvedRoute route) {
+        SseEventReader reader = new SseEventReader(upstream.body());
+        StreamTranslator translator = route.adapter().newStreamTranslator(route);
+        List<String> pending = new ArrayList<>();
+        while (true) {
+            SseEvent event;
+            try {
+                event = reader.next();
+            } catch (IOException e) {
+                closeQuietly(upstream);
+                return null;
+            }
+            if (event == null) {
+                if (translator.isComplete()) {
+                    return new PrimedStream(reader, translator, pending, true);
+                }
+                closeQuietly(upstream);
+                return null;
+            }
+            List<String> translated = translator.translate(event);
+            pending.addAll(translated);
+            if (translated.stream().anyMatch(ChatCompletionController::isOutput)) {
+                return new PrimedStream(reader, translator, pending, false);
+            }
+        }
+    }
+
+    /** 模型真正的输出：非空文字或工具调用。和 TTFT 的判断是同一个标准。 */
+    static boolean isOutput(String data) {
+        return (data.contains("\"content\":\"") && !data.contains("\"content\":\"\""))
+                || data.contains("\"tool_calls\":[");
+    }
+
+    private static void closeQuietly(HttpResponse<InputStream> upstream) {
+        try {
+            upstream.body().close();
+        } catch (IOException ignored) {
+            // 已经断了的连接，关不掉也无所谓
+        }
+    }
+
+    /**
+     * 流式：先写出准备阶段暂存的事件，再一个一个读上游后续的 SSE 事件，翻译成 OpenAI 格式，每处理完一个事件就 flush。
      *
      * 读和写分开 try：读失败说明上游断了，写失败说明客户端断了，两种情况要区分开记录。
-     * 注意：此时状态码 200 已经发出去，出错也没法再改状态码了，只能结束这个流。
+     * 注意：此时已经给客户端写出过内容，出错也不能再换上游了（否则客户端会收到两段拼起来的回答），只能结束这个流。
      */
-    private Outcome relayStream(InputStream upstreamBody, ResolvedRoute route,
-                                HttpServletResponse response, RequestStats stats) throws IOException {
+    private Outcome relayStream(PrimedStream primed, HttpServletResponse response, RequestStats stats)
+            throws IOException {
         response.setStatus(200);
         response.setContentType("text/event-stream");
         response.setCharacterEncoding("UTF-8");
         response.setHeader("Cache-Control", "no-cache");
         response.setHeader("X-Accel-Buffering", "no"); // 告诉前面的 Nginx 之类不要缓冲
         OutputStream out = response.getOutputStream();
-        SseEventReader reader = new SseEventReader(upstreamBody);
-        StreamTranslator translator = route.adapter().newStreamTranslator(route);
+        SseEventReader reader = primed.reader();
+        StreamTranslator translator = primed.translator();
 
+        List<String> translated = primed.pending();
         while (true) {
+            if (!translated.isEmpty()) {
+                try {
+                    for (String data : translated) {
+                        stats.observeStreamData(data, this);
+                        out.write(("data: " + data + "\n\n").getBytes(StandardCharsets.UTF_8));
+                    }
+                    out.flush(); // 一个上游事件处理完，马上推给客户端
+                } catch (IOException e) {
+                    // 方法返回时 try-with-resources 会关闭上游 InputStream，上游连接随之断开
+                    return Outcome.CLIENT_ABORT;
+                }
+            }
             SseEvent event;
             try {
                 event = reader.next();
@@ -295,20 +376,7 @@ public class ChatCompletionController {
                 // 上游关闭了连接。收到过结束标志才算正常结束，否则是被截断了
                 return translator.isComplete() ? Outcome.OK : Outcome.UPSTREAM_BROKEN;
             }
-            List<String> translated = translator.translate(event);
-            if (translated.isEmpty()) {
-                continue;
-            }
-            try {
-                for (String data : translated) {
-                    stats.observeStreamData(data, this);
-                    out.write(("data: " + data + "\n\n").getBytes(StandardCharsets.UTF_8));
-                }
-                out.flush(); // 一个上游事件处理完，马上推给客户端
-            } catch (IOException e) {
-                // 方法返回时 try-with-resources 会关闭上游 InputStream，上游连接随之断开
-                return Outcome.CLIENT_ABORT;
-            }
+            translated = translator.translate(event);
         }
     }
 
@@ -496,9 +564,7 @@ public class ChatCompletionController {
             // 模型真正"开始输出"的 chunk：第一个用来算 TTFT，总数用来在没有 usage 时估算输出 token。
             // 两种都算：带非空文字的，和带工具调用的。agent 的一轮回复经常只有工具调用、没有文字，
             // 只看文字的话，这种请求的 TTFT 会是空的，客户端中途断开时输出 token 也会估成 0（少收钱）
-            boolean text = data.contains("\"content\":\"") && !data.contains("\"content\":\"\"");
-            boolean toolCall = data.contains("\"tool_calls\":[");
-            if (text || toolCall) {
+            if (isOutput(data)) {
                 contentChunks++;
                 if (firstTokenNanos < 0) {
                     firstTokenNanos = System.nanoTime();

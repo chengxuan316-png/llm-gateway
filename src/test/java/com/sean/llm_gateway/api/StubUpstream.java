@@ -37,6 +37,10 @@ class StubUpstream {
     volatile int streamEvents;
     volatile long eventIntervalMs;
     volatile boolean truncateStream;
+    /** 回 200 和 SSE 响应头之后，不发任何事件就断开 */
+    volatile boolean breakBeforeFirstEvent;
+    /** 只发一个只有 role 的开场 chunk 就断开：仍然算"第一个有效事件之前" */
+    volatile boolean breakAfterRoleChunk;
     volatile String lastPath;
     volatile String lastRequestBody;
     volatile Headers lastHeaders;
@@ -73,6 +77,8 @@ class StubUpstream {
         streamEvents = 3;
         eventIntervalMs = 0;
         truncateStream = false;
+        breakBeforeFirstEvent = false;
+        breakAfterRoleChunk = false;
         lastPath = null;
         lastRequestBody = null;
         lastHeaders = null;
@@ -112,6 +118,13 @@ class StubUpstream {
 
     private void openAiStream(HttpExchange ex) throws IOException, InterruptedException {
         OutputStream out = startSse(ex);
+        if (breakBeforeFirstEvent) {
+            return; // 响应头已发出，连接随 try-with-resources 关闭，一个事件都没有
+        }
+        if (breakAfterRoleChunk) {
+            write(out, null, "{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}");
+            return;
+        }
         for (int i = 0; i < streamEvents; i++) {
             pause();
             write(out, null, "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tok" + i + "\"}}]}");
