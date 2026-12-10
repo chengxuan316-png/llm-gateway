@@ -21,6 +21,10 @@ Java 21 · Spring Boot 4 · **虚拟线程** · MySQL · Redis（Lua）· Caffei
 - **高可用**：主上游注入 50% 故障，40 个请求全部成功；10 次调用后熔断，之后不再请求故障上游
 - **Redis 故障**：鉴权和限流自动降级；熔断后不再等超时，单请求延迟从 0.7s 回到 0.14s
 
+## 真实调用方
+
+[旅行规划项目](https://github.com/chengxuan316-png/smart-travel-itinerary-planner)的所有模型调用都经过这个网关：请求解析、攻略导入，以及一个工具调用型的行程助手（agent 循环在旅行后端，每条消息最多 6 轮工具调用）。旅行后端只持有一个网关虚拟 key，厂商 key、限流、计费和失败切换都在网关里；助手的每次回复都带上它这一轮调用的网关 `X-Request-Id`，能在网关日志和用量表里一一对上。工具调用（`tools` / `tool_calls` / `tool` 消息）对 OpenAI 兼容厂商原样透传；转换成 Claude 格式还没做。
+
 ## 架构
 
 ```mermaid
