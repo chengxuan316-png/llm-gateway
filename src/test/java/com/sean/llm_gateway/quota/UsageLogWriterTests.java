@@ -129,7 +129,7 @@ class UsageLogWriterTests {
     private UsageLogWriter newWriter() {
         GatewayProperties properties = new GatewayProperties(null, null, Map.of(), Map.of(), null,
                 new GatewayProperties.Quota(Duration.ofSeconds(60), 1024, 100, 10, Duration.ofMillis(10),
-                        3, Duration.ofMillis(1), spillDir.toString(), Duration.ofHours(1)),
+                        3, Duration.ofMillis(1), spillDir.toString(), Duration.ofHours(1), Duration.ofSeconds(5)),
                 null, 3, null);
         return new UsageLogWriter(repository, properties, new SimpleMeterRegistry(), JsonMapper.builder().build());
     }

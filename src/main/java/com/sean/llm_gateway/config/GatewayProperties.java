@@ -100,6 +100,7 @@ public record GatewayProperties(
      * @param usageRetryBackoff       第一次重试前等多久，之后每次翻倍（指数退避）
      * @param usageSpillDir           重试也失败时，这一批落到这个本地目录，数据库恢复后补写
      * @param usageSpillReplayInterval 多久检查一次有没有待补写的文件
+     * @param reconcileInterval        Redis 余额对账多久跑一次
      */
     public record Quota(
             @DefaultValue("60s") Duration window,
@@ -110,6 +111,7 @@ public record GatewayProperties(
             @DefaultValue("3") int usageRetryAttempts,
             @DefaultValue("200ms") Duration usageRetryBackoff,
             @DefaultValue("data/usage-spill") String usageSpillDir,
-            @DefaultValue("30s") Duration usageSpillReplayInterval) {
+            @DefaultValue("30s") Duration usageSpillReplayInterval,
+            @DefaultValue("5s") Duration reconcileInterval) {
     }
 }

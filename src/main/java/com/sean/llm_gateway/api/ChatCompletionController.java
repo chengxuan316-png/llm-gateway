@@ -167,7 +167,7 @@ public class ChatCompletionController {
         if (stats.key != null) {
             stats.promptEstimate = TokenEstimates.prompt(body.length);
             QuotaService.Decision decision = quotaService.admit(stats.key, stats.route, stats.promptEstimate,
-                    TokenEstimates.completion(request, defaultCompletionTokens));
+                    TokenEstimates.completion(request, defaultCompletionTokens), stats.requestId);
             if (decision instanceof QuotaService.Rejected rejected) {
                 writeRejection(response, rejected);
                 finish(stats.end(Outcome.RATE_LIMITED, 429));
@@ -403,15 +403,15 @@ public class ChatCompletionController {
         long costMicros = stats.route == null ? 0
                 : Pricing.costMicros(promptTokens, completionTokens, stats.route.inputPrice(), stats.route.outputPrice());
 
-        if (stats.admission != null) {
-            quotaService.settle(stats.admission, promptTokens + completionTokens, costMicros);
-        }
+        // Redis 没结算上（降级放行，或此刻不可用）：用量日志标成待对账，Redis 恢复后补上
+        boolean redisPending = stats.admission != null
+                && !quotaService.settle(stats.admission, promptTokens + completionTokens, costMicros);
         if (stats.key != null) {
             usageLogWriter.submit(new UsageRecord(stats.requestId, stats.key.id(), stats.key.metered(),
                     stats.model, stats.route == null ? "-" : stats.route.providerName(), stats.stream,
                     stats.status, stats.outcome.name(), promptTokens, completionTokens, estimated, costMicros,
                     stats.ttftMillis() < 0 ? null : (int) stats.ttftMillis(), (int) stats.totalMillis(),
-                    LocalDateTime.now()));
+                    LocalDateTime.now(), redisPending, Math.max(1, stats.attempts)));
         }
         // 指标的 model 标签只用配置里的模型名：客户端乱填的名字不能进标签，否则时间序列数量会失控
         metrics.record(new GatewayMetrics.Sample(

@@ -10,10 +10,15 @@
 --
 -- KEYS[1] 当前窗口 RPM 计数   KEYS[2] 上一窗口 RPM 计数
 -- KEYS[3] 当前窗口 TPM 计数   KEYS[4] 上一窗口 TPM 计数
--- KEYS[5] 余额
+-- KEYS[5] 余额              KEYS[6] 这个请求的预扣记录（按请求 ID）
 -- ARGV[1] 当前时间（毫秒）     ARGV[2] 窗口长度（毫秒）
 -- ARGV[3] RPM 上限（-1 不限）  ARGV[4] TPM 上限（-1 不限）
 -- ARGV[5] 本次预占的 token 数  ARGV[6] 本次预扣的费用   ARGV[7] 是否检查余额（1/0）
+-- ARGV[8] 预扣记录保留多久（毫秒）
+--
+-- 预扣记录：扣余额的同时，记下"这个请求预扣了多少"。结算和对账都看它：
+-- 有它，说明 Redis 的余额里已经扣过这个请求的预估费用，结算时退补差额；
+-- 没有，说明 Redis 从没扣过（准入时 Redis 不可用而降级放行），对账时要扣掉全部实际费用。
 --
 -- 返回 {结果, 已用量, 建议多少毫秒后重试}
 --   结果：0 通过；1 超 RPM；2 超 TPM；3 Redis 里还没有余额（要先从数据库加载）；4 余额不足
@@ -56,6 +61,7 @@ if checkBalance then
         return {4, tonumber(balance), 0}
     end
     redis.call('DECRBY', KEYS[5], cost)
+    redis.call('SET', KEYS[6], cost, 'PX', tonumber(ARGV[8]))
 end
 
 -- 计数器保留两个窗口长度：下一个窗口还要把它当"上一窗口"来读

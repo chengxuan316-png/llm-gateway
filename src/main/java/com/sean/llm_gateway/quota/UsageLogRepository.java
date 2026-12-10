@@ -3,6 +3,7 @@ package com.sean.llm_gateway.quota;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -25,8 +26,8 @@ public class UsageLogRepository {
     private static final String INSERT = """
             INSERT INTO usage_logs (request_id, key_id, model, provider, stream, status, outcome,
                                     prompt_tokens, completion_tokens, usage_estimated, cost_micros,
-                                    ttft_ms, latency_ms, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""";
+                                    ttft_ms, latency_ms, created_at, redis_pending, attempts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""";
 
     private static final String DEDUCT = """
             UPDATE api_keys SET balance_micros = balance_micros - ? WHERE id = ? AND balance_micros IS NOT NULL""";
@@ -80,6 +81,9 @@ public class UsageLogRepository {
                 }
                 ps.setInt(13, r.latencyMs());
                 ps.setTimestamp(14, Timestamp.valueOf(r.createdAt()));
+                // 不计费的 key 没有余额可对，不用等对账
+                ps.setBoolean(15, r.redisPending() && r.metered());
+                ps.setInt(16, Math.max(1, r.attempts()));
             });
             List<Object[]> deductions = deductions(fresh);
             if (!deductions.isEmpty()) {
@@ -106,6 +110,49 @@ public class UsageLogRepository {
         List<Object[]> deductions = new ArrayList<>();
         costByKey.forEach((keyId, cost) -> deductions.add(new Object[] {cost, keyId}));
         return deductions;
+    }
+
+    /** 一条等对账的用量：Redis 余额还欠它的结算。 */
+    public record Pending(long id, String requestId, long keyId, long costMicros) {
+    }
+
+    /** 数据库余额，和同一时刻还在等对账的请求：在一个事务里读，彼此一致。 */
+    public record BalanceSnapshot(Long balanceMicros, List<String> pendingRequestIds) {
+    }
+
+    public List<Pending> pending(int limit) {
+        return jdbc.query("""
+                SELECT id, request_id, key_id, cost_micros FROM usage_logs
+                WHERE redis_pending = TRUE ORDER BY id LIMIT ?""",
+                (rs, i) -> new Pending(rs.getLong(1), rs.getString(2), rs.getLong(3), rs.getLong(4)), limit);
+    }
+
+    public int pendingCount() {
+        Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM usage_logs WHERE redis_pending = TRUE", Integer.class);
+        return count == null ? 0 : count;
+    }
+
+    public void clearPending(Collection<String> requestIds) {
+        if (requestIds.isEmpty()) {
+            return;
+        }
+        String placeholders = String.join(",", Collections.nCopies(requestIds.size(), "?"));
+        jdbc.update("UPDATE usage_logs SET redis_pending = FALSE WHERE request_id IN (" + placeholders + ")",
+                requestIds.toArray());
+    }
+
+    public BalanceSnapshot balanceWithPending(long keyId) {
+        return transaction.execute(status -> {
+            List<Long> balance = jdbc.query("SELECT balance_micros FROM api_keys WHERE id = ?",
+                    (rs, i) -> {
+                        long value = rs.getLong(1);
+                        return rs.wasNull() ? null : value;
+                    }, keyId);
+            List<String> pending = jdbc.queryForList(
+                    "SELECT request_id FROM usage_logs WHERE key_id = ? AND redis_pending = TRUE",
+                    String.class, keyId);
+            return new BalanceSnapshot(balance.isEmpty() ? null : balance.get(0), pending);
+        });
     }
 
     /** 某个 key 最近的请求记录，给管理接口用。 */
