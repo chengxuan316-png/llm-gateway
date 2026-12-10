@@ -90,6 +90,10 @@ gateway:
       type: anthropic
       base-url: https://api.anthropic.com
       api-key: ${ANTHROPIC_API_KEY:}
+    openai:
+      type: openai
+      base-url: https://api.openai.com/v1
+      api-key: ${OPENAI_API_KEY:}
 
   # 对外的模型名 → 由哪个厂商的哪个模型服务。客户端只认左边的名字，换厂商只改这里
   # input-price / output-price：美元 / 每百万 token，不写表示免费。真实模型按厂商官网价格填写
@@ -119,3 +123,8 @@ gateway:
     claude-haiku:
       provider: anthropic
       upstream-model: claude-haiku-5-5
+    # OpenAI 的模型名更新很快，不写死：启动前设置 OPENAI_MODEL，
+    # 可用的名字用 curl https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_KEY" 查
+    gpt:
+      provider: openai
+      upstream-model: ${OPENAI_MODEL:}
