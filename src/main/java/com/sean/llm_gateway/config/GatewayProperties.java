@@ -2,6 +2,8 @@ package com.sean.llm_gateway.config;
 
 import java.math.BigDecimal;
 import java.time.Duration;
+
+import org.springframework.util.unit.DataSize;
 import java.util.List;
 import java.util.Map;
 
@@ -91,27 +93,28 @@ public record GatewayProperties(
     }
 
     /**
-     * @param window                  限流的时间窗口（RPM/TPM 里的 "M"）
-     * @param defaultCompletionTokens 请求没写 max_tokens 时，预估输出多少 token（用于预扣和 TPM 预占）
-     * @param usageQueueCapacity      用量日志内存队列的容量；满了会丢弃并告警，不阻塞请求
-     * @param usageBatchSize          每批最多写多少条用量日志
-     * @param usageFlushInterval      队列不满一批时，最长多久写一次库
-     * @param usageRetryAttempts      一批写库失败后最多重试几次（不含第一次）
-     * @param usageRetryBackoff       第一次重试前等多久，之后每次翻倍（指数退避）
-     * @param usageSpillDir           重试也失败时，这一批落到这个本地目录，数据库恢复后补写
-     * @param usageSpillReplayInterval 多久检查一次有没有待补写的文件
-     * @param reconcileInterval        Redis 余额对账多久跑一次
+     * @param window                    限流的时间窗口（RPM/TPM 里的 "M"）
+     * @param defaultCompletionTokens   请求没写 max_tokens 时，预估输出多少 token（用于预扣和 TPM 预占）
+     * @param usageBatchSize            每批最多写多少条用量日志
+     * @param usageFlushInterval        凑不满一批时，最长多久写一次库
+     * @param usageJournalDir           用量日志的本地预写日志目录，每个网关实例一个（目录有文件锁）
+     * @param usageJournalSegmentSize   日志段文件写到多大换下一个
+     * @param usageJournalFsyncInterval 多久统一 fsync 一次。只影响断电时最多丢多少，kill -9 不丢
+     * @param usageLegacySpillDir       旧版本的落盘目录：启动时把里面的记录导入日志
+     * @param reconcileInterval         Redis 余额对账多久跑一次
+     * @param reservationTimeout        预扣多久没结算就当作请求已死、退回预扣（网关进程被强杀时）。
+     *                                  设短了只是会让超长请求期间少占一点余额，结算时仍按实际费用扣，账不会错
      */
     public record Quota(
             @DefaultValue("60s") Duration window,
             @DefaultValue("1024") int defaultCompletionTokens,
-            @DefaultValue("10000") int usageQueueCapacity,
             @DefaultValue("500") int usageBatchSize,
             @DefaultValue("1s") Duration usageFlushInterval,
-            @DefaultValue("3") int usageRetryAttempts,
-            @DefaultValue("200ms") Duration usageRetryBackoff,
-            @DefaultValue("data/usage-spill") String usageSpillDir,
-            @DefaultValue("30s") Duration usageSpillReplayInterval,
-            @DefaultValue("5s") Duration reconcileInterval) {
+            @DefaultValue("data/usage-journal") String usageJournalDir,
+            @DefaultValue("16MB") DataSize usageJournalSegmentSize,
+            @DefaultValue("10ms") Duration usageJournalFsyncInterval,
+            @DefaultValue("data/usage-spill") String usageLegacySpillDir,
+            @DefaultValue("5s") Duration reconcileInterval,
+            @DefaultValue("15m") Duration reservationTimeout) {
     }
 }

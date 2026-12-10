@@ -3,11 +3,14 @@ package com.sean.llm_gateway.quota;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.core.Cursor;
+import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.core.script.RedisScript;
@@ -41,6 +44,7 @@ public class QuotaService {
     private static final RedisScript<List> ADMIT = script("scripts/admit.lua", List.class);
     private static final RedisScript<Long> SETTLE = script("scripts/settle.lua", Long.class);
     private static final RedisScript<Long> RECONCILE = script("scripts/reconcile.lua", Long.class);
+    private static final RedisScript<Long> RELEASE = script("scripts/release.lua", Long.class);
     private static final RedisScript<Long> LOAD_BALANCE = script("scripts/load_balance.lua", Long.class);
 
     /** 预扣记录保留多久：比任何一个请求都长得多，过期只是兜底清理 */
@@ -52,6 +56,7 @@ public class QuotaService {
     private final RedisGuard redisGuard;
     private final UsageLogRepository usage;
     private final long windowMillis;
+    private final long reservationTimeoutMillis;
 
     public QuotaService(StringRedisTemplate redis, RedisGuard redisGuard, UsageLogRepository usage,
                         GatewayProperties properties) {
@@ -59,6 +64,7 @@ public class QuotaService {
         this.redisGuard = redisGuard;
         this.usage = usage;
         this.windowMillis = properties.quota().window().toMillis();
+        this.reservationTimeoutMillis = properties.quota().reservationTimeout().toMillis();
     }
 
     public enum Reason { REQUESTS, TOKENS, BALANCE }
@@ -111,18 +117,18 @@ public class QuotaService {
         List<String> keys = List.of(
                 tag + ":rpm:" + window, tag + ":rpm:" + (window - 1),
                 tag + ":tpm:" + window, tag + ":tpm:" + (window - 1),
-                balanceKey(key.id()), reservationKey(key.id(), requestId));
+                balanceKey(key.id()), reservationKey(key.id(), requestId), reservationsKey(key.id()));
         Admission admission = new Admission(key.id(), key.metered(), keys.get(2), tokens, cost, requestId);
 
         try {
-            List<?> result = runAdmit(keys, nowMillis, key, tokens, cost);
+            List<?> result = runAdmit(keys, nowMillis, key, tokens, cost, requestId);
             if (code(result) == 3) {
                 // Redis 里还没有这个 key 的余额（第一次使用、Redis 重启过、或刚充值）：从数据库加载后重试一次
                 if (!loadBalance(key.id())) {
                     // 数据库里余额已经是 NULL（刚改成不计费），缓存里的 metered 还没过期：按不计费处理
                     return admit(withoutMetering(key), route, estimatedPromptTokens, estimatedCompletionTokens, nowMillis);
                 }
-                result = runAdmit(keys, nowMillis, key, tokens, cost);
+                result = runAdmit(keys, nowMillis, key, tokens, cost, requestId);
             }
             return switch ((int) code(result)) {
                 case 0 -> new Allowed(admission, false);
@@ -154,9 +160,9 @@ public class QuotaService {
         try {
             redisGuard.call(() -> redis.execute(SETTLE,
                     List.of(a.tpmKey(), balanceKey(a.keyId()), reservationKey(a.keyId(), a.requestId()),
-                            reconciledKey(a.keyId(), a.requestId())),
+                            reconciledKey(a.keyId(), a.requestId()), reservationsKey(a.keyId())),
                     String.valueOf(tokenDelta), String.valueOf(a.metered() ? actualCost : 0),
-                    a.metered() ? "1" : "0", String.valueOf(RESERVATION_TTL.toMillis())));
+                    a.metered() ? "1" : "0", String.valueOf(RESERVATION_TTL.toMillis()), a.requestId()));
             return true;
         } catch (RuntimeException e) {
             log.warn("quota settle failed for key {}, will reconcile: {}", a.keyId(), e.getMessage());
@@ -171,8 +177,9 @@ public class QuotaService {
      */
     public boolean reconcile(long keyId, String requestId, long actualCost) {
         Long applied = redisGuard.call(() -> redis.execute(RECONCILE,
-                List.of(balanceKey(keyId), reservationKey(keyId, requestId), reconciledKey(keyId, requestId)),
-                String.valueOf(actualCost), String.valueOf(RECONCILED_TTL.toMillis())));
+                List.of(balanceKey(keyId), reservationKey(keyId, requestId), reconciledKey(keyId, requestId),
+                        reservationsKey(keyId)),
+                String.valueOf(actualCost), String.valueOf(RECONCILED_TTL.toMillis()), requestId));
         return applied != null && applied == 1;
     }
 
@@ -185,13 +192,51 @@ public class QuotaService {
         }
     }
 
-    private List<?> runAdmit(List<String> keys, long nowMillis, ApiKeyInfo key, int tokens, long cost) {
+    private List<?> runAdmit(List<String> keys, long nowMillis, ApiKeyInfo key, int tokens, long cost,
+                             String requestId) {
         return redisGuard.call(() -> redis.execute(ADMIT, keys,
                 String.valueOf(nowMillis), String.valueOf(windowMillis),
                 String.valueOf(key.rpmLimit() == null ? -1 : key.rpmLimit()),
                 String.valueOf(key.tpmLimit() == null ? -1 : key.tpmLimit()),
                 String.valueOf(tokens), String.valueOf(cost), key.metered() ? "1" : "0",
-                String.valueOf(RESERVATION_TTL.toMillis())));
+                String.valueOf(RESERVATION_TTL.toMillis()),
+                String.valueOf(nowMillis + reservationTimeoutMillis), requestId));
+    }
+
+    /** 一次清理退回了多少个预扣、多少钱。 */
+    public record Released(int reservations, long micros) {
+    }
+
+    /**
+     * 退回过期的预扣：截止时间前没有结算的请求，当作已经死了（多半是网关进程被强杀，在途请求永远不会结算）。
+     * 不退的话，这些钱一直扣在 Redis 余额里，而这个 key 的余额又不会重新加载，误差永远不会消失。
+     */
+    public Released releaseExpired(long nowMillis) {
+        int count = 0;
+        long micros = 0;
+        ScanOptions options = ScanOptions.scanOptions().match("gw:{k*}:resv").count(500).build();
+        List<String> registries = new ArrayList<>();
+        redisGuard.run(() -> {
+            try (Cursor<String> cursor = redis.scan(options)) {
+                cursor.forEachRemaining(registries::add);
+            }
+        });
+        for (String registry : registries) {
+            long keyId = Long.parseLong(registry.substring("gw:{k".length(), registry.indexOf('}')));
+            Set<String> expired = redisGuard.call(() ->
+                    redis.opsForZSet().rangeByScore(registry, Double.NEGATIVE_INFINITY, nowMillis, 0, 500));
+            for (String requestId : expired == null ? Set.<String>of() : expired) {
+                Long refunded = redisGuard.call(() -> redis.execute(RELEASE,
+                        List.of(balanceKey(keyId), reservationKey(keyId, requestId), registry), requestId));
+                if (refunded != null && refunded > 0) {
+                    count++;
+                    micros += refunded;
+                    log.warn("released reservation of {} micros for request {} (key {}): not settled in time",
+                            refunded, requestId, keyId);
+                }
+            }
+        }
+        return new Released(count, micros);
     }
 
     /**
@@ -236,6 +281,11 @@ public class QuotaService {
     /** 同一个 hash tag：和余额在同一个分片上，Lua 脚本才能一起操作 */
     static String reservationKey(long keyId, String requestId) {
         return "gw:{k" + keyId + "}:res:" + requestId;
+    }
+
+    /** 这个 key 所有在途预扣的登记表：请求 ID -> 截止时间 */
+    static String reservationsKey(long keyId) {
+        return "gw:{k" + keyId + "}:resv";
     }
 
     static String reconciledKey(long keyId, String requestId) {

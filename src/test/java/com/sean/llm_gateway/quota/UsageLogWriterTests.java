@@ -2,8 +2,10 @@ package com.sean.llm_gateway.quota;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -14,149 +16,189 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.dao.DataAccessResourceFailureException;
-
-import com.sean.llm_gateway.config.GatewayProperties;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * 用量日志写库失败时的重试、落盘、补写。不需要真数据库：用一个可以随时"挂掉"的假仓库。
+ * 用量日志：先进本地预写日志，再写库。不需要真数据库：用一个可以随时"挂掉"的假仓库。
+ *
+ * 混沌测试里复现过的两种丢账单，这里各有一个对应的测试：
+ * 进程被 kill -9（内存队列里的记录丢失），数据库挂住超过两分钟（内存队列写满后开始丢弃）。
  */
 class UsageLogWriterTests {
 
     @TempDir
-    Path spillDir;
+    Path dir;
 
     private final FlakyRepository repository = new FlakyRepository();
+    private final JsonMapper json = JsonMapper.builder().build();
+    private final List<UsageLogWriter> writers = new ArrayList<>();
 
-    @Test
-    void briefOutageIsAbsorbedByRetries() throws Exception {
-        repository.failNext.set(2); // 前两次失败，第三次成功（最多重试 3 次）
-        UsageLogWriter writer = newWriter();
-        writer.start();
-
-        UsageRecord record = record(100);
-        writer.submit(record);
-
-        await(() -> repository.saved.containsKey(record.requestId()));
-        assertThat(repository.calls.get()).isEqualTo(3);
-        assertThat(spillFiles()).isEmpty(); // 重试就扛住了，不需要落盘
-        writer.stop();
-    }
-
-    @Test
-    void longOutageSpillsToDiskAndReplaysAfterRecovery() throws Exception {
-        repository.down = true;
-        UsageLogWriter writer = newWriter();
-        writer.start();
-
-        UsageRecord record = record(100);
-        writer.submit(record);
-
-        await(() -> spillFiles().size() == 1);
-        assertThat(repository.saved).isEmpty();
-        assertThat(writer.pendingSpillFiles()).isEqualTo(1);
-
-        // 数据库恢复：下一轮补写把文件写进去，然后删掉文件
-        repository.down = false;
-        writer.replaySpilled();
-
-        assertThat(repository.saved).containsOnlyKeys(record.requestId());
-        assertThat(repository.saved.get(record.requestId())).isEqualTo(record); // 落盘再读回来，内容一字不差
-        assertThat(spillFiles()).isEmpty();
-        assertThat(writer.pendingSpillFiles()).isZero();
-        writer.stop();
-    }
-
-    @Test
-    void shutdownDuringOutageSpillsQueueAndNextStartReplaysIt() throws Exception {
-        repository.down = true;
-        UsageLogWriter first = newWriter(); // 不启动后台线程：模拟记录还在队列里就开始停机
-        List<UsageRecord> records = List.of(record(1), record(2), record(3));
-        records.forEach(first::submit);
-
-        first.stop();
-        assertThat(spillFiles()).hasSize(1);
-
-        // 重启后数据库已经恢复：启动时自动补写，不需要人工介入
-        repository.down = false;
-        UsageLogWriter second = newWriter();
-        second.start();
-
-        await(() -> repository.saved.size() == 3);
-        await(() -> spillFiles().isEmpty());
-        second.stop();
-    }
-
-    @Test
-    void replayingTheSameFileTwiceDoesNotDoubleBill() throws Exception {
-        UsageSpillStore store = new UsageSpillStore(spillDir, JsonMapper.builder().build());
-        UsageRecord record = record(100);
-        repository.saveBatch(List.of(record)); // 已经写进去了，但文件也还在（比如删文件前进程崩了）
-        store.spill(List.of(record));
-
-        UsageLogWriter writer = newWriter();
-        writer.replaySpilled();
-
-        assertThat(repository.saved).hasSize(1);
-        assertThat(repository.billedMicros).hasValue(100); // 只扣了一次钱
-        assertThat(spillFiles()).isEmpty();
-    }
-
-    @Test
-    void unreadableSpillFileIsSetAsideInsteadOfBlockingReplay() throws Exception {
-        UsageSpillStore store = new UsageSpillStore(spillDir, JsonMapper.builder().build());
-        Files.createDirectories(spillDir);
-        Files.writeString(spillDir.resolve("usage-0000000000001-broken.jsonl"), "{not json\n");
-        UsageRecord good = record(5);
-        store.spill(List.of(good));
-
-        newWriter().replaySpilled();
-
-        assertThat(repository.saved).containsOnlyKeys(good.requestId()); // 坏文件不影响后面的文件
-        try (var files = Files.list(spillDir)) {
-            assertThat(files.map(p -> p.getFileName().toString()).toList())
-                    .containsExactly("usage-0000000000001-broken.jsonl.bad");
+    @AfterEach
+    void stopWriters() throws Exception {
+        for (UsageLogWriter writer : writers) {
+            try {
+                writer.stop();
+            } catch (RuntimeException ignored) {
+                // 已经"崩溃"的实例
+            }
         }
+    }
+
+    @Test
+    void recordsReachTheDatabase() throws Exception {
+        UsageLogWriter writer = start(1 << 20);
+        List<UsageRecord> records = records(250);
+        records.forEach(writer::submit);
+
+        await(() -> repository.saved.size() == 250);
+        assertThat(new ArrayList<>(repository.saved.keySet()))
+                .as("in the order they were appended")
+                .containsExactlyElementsOf(records.stream().map(UsageRecord::requestId).toList());
+    }
+
+    @Test
+    void killDashNineLosesNothing() throws Exception {
+        repository.down = true; // 记录全部还没写库
+        UsageLogWriter writer = start(1 << 20);
+        List<UsageRecord> records = records(300);
+        records.forEach(writer::submit);
+        writer.crashForTest(); // 不刷盘、不写检查点、不做任何收尾
+
+        repository.down = false;
+        start(1 << 20); // 同一个目录上"重启"
+
+        await(() -> repository.saved.size() == 300);
+        assertThat(repository.billedMicros.get()).isEqualTo(300 * 13);
+    }
+
+    @Test
+    void aLongDatabaseOutageOnlyDelaysRecords() throws Exception {
+        repository.down = true;
+        UsageLogWriter writer = start(64 * 1024); // 小段，顺便覆盖换段
+        List<UsageRecord> records = records(20_000); // 旧实现的内存队列只有 1 万
+        records.forEach(writer::submit);
+        Thread.sleep(300);
+        assertThat(repository.saved).isEmpty();
+        assertThat(writer.lagBytes()).isPositive();
+
+        repository.down = false;
+        await(() -> repository.saved.size() == 20_000);
+        assertThat(repository.billedMicros.get()).isEqualTo(20_000 * 13);
+        await(() -> writer.lagBytes() == 0);
+        await(() -> segmentFiles().size() == 1); // 消费完的段都删掉了，只剩正在写的那个
+    }
+
+    @Test
+    void aCrashAfterTheDatabaseWriteReplaysTheBatchButChargesOnce() throws Exception {
+        UsageLogWriter writer = start(1 << 20);
+        records(50).forEach(writer::submit);
+        await(() -> repository.saved.size() == 50);
+        writer.crashForTest();
+        // "写库成功、检查点还没存"时崩了：退回到上一个检查点
+        Files.deleteIfExists(dir.resolve("checkpoint"));
+
+        start(1 << 20);
+        await(() -> repository.calls.get() >= 2);
+        Thread.sleep(200);
+        assertThat(repository.saved).hasSize(50);
+        assertThat(repository.billedMicros.get()).isEqualTo(50 * 13);
+    }
+
+    @Test
+    void aTornLastLineFromACrashIsSkippedAndABadLineIsSetAside() throws Exception {
+        UsageLogWriter writer = start(1 << 20);
+        repository.down = true;
+        UsageRecord good = record();
+        writer.submit(good);
+        writer.crashForTest();
+        // 进程死在写一行的中间；另外有人手工改坏了一行
+        Path segment = segmentFiles().getLast();
+        Files.writeString(segment, "{not json\n{\"requestId\":\"torn", StandardOpenOption.APPEND);
+
+        repository.down = false;
+        UsageLogWriter restarted = start(1 << 20);
+        UsageRecord after = record();
+        restarted.submit(after);
+
+        await(() -> repository.saved.containsKey(after.requestId()));
+        assertThat(repository.saved).containsKeys(good.requestId(), after.requestId()).hasSize(2);
+        assertThat(Files.readString(dir.resolve("bad-lines.jsonl"))).isEqualTo("{not json\n");
+    }
+
+    @Test
+    void legacySpillFilesAreImported() throws Exception {
+        Path legacy = dir.resolveSibling(dir.getFileName() + "-legacy");
+        Files.createDirectories(legacy);
+        UsageRecord old = record();
+        Files.writeString(legacy.resolve("usage-0000000000001-abcd.jsonl"),
+                new String(json.writeValueAsBytes(old), StandardCharsets.UTF_8) + "\n");
+
+        UsageLogWriter writer = new UsageLogWriter(repository, json, new SimpleMeterRegistry(), dir, 1 << 20,
+                Duration.ofMillis(10), 100, Duration.ofMillis(20), legacy);
+        writers.add(writer);
+        writer.start();
+
+        await(() -> repository.saved.containsKey(old.requestId()));
+        assertThat(legacy).isEmptyDirectory();
+    }
+
+    @Test
+    void twoInstancesCannotShareAJournal() {
+        start(1 << 20);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> start(1 << 20))
+                .hasMessageContaining("used by another gateway process");
     }
 
     // ---------------------------------------------------------------- helpers
 
-    private UsageLogWriter newWriter() {
-        GatewayProperties properties = new GatewayProperties(null, null, Map.of(), Map.of(), null,
-                new GatewayProperties.Quota(Duration.ofSeconds(60), 1024, 100, 10, Duration.ofMillis(10),
-                        3, Duration.ofMillis(1), spillDir.toString(), Duration.ofHours(1), Duration.ofSeconds(5)),
-                null, 3, null);
-        return new UsageLogWriter(repository, properties, new SimpleMeterRegistry(), JsonMapper.builder().build());
+    private UsageLogWriter start(long segmentBytes) {
+        UsageLogWriter writer = new UsageLogWriter(repository, json, new SimpleMeterRegistry(), dir, segmentBytes,
+                Duration.ofMillis(10), 100, Duration.ofMillis(20), dir.resolve("no-legacy"));
+        writers.add(writer);
+        writer.start();
+        return writer;
     }
 
-    private List<Path> spillFiles() {
-        return new UsageSpillStore(spillDir, JsonMapper.builder().build()).pending();
+    private List<Path> segmentFiles() {
+        try (var files = Files.list(dir)) {
+            return files.filter(p -> p.getFileName().toString().startsWith(UsageJournal.PREFIX)).sorted().toList();
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
     }
 
-    private static UsageRecord record(long costMicros) {
+    private static List<UsageRecord> records(int count) {
+        List<UsageRecord> records = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            records.add(record());
+        }
+        return records;
+    }
+
+    private static UsageRecord record() {
         return new UsageRecord(UUID.randomUUID().toString(), 7, true, "gpt-test", "stub", false, 200, "OK",
-                3, 1, false, costMicros, 120, 450, LocalDateTime.of(2026, 12, 10, 20, 0, 0, 123_000_000));
+                3, 1, false, 13, 120, 450, LocalDateTime.of(2026, 12, 10, 20, 0, 0, 123_000_000));
     }
 
     private static void await(BooleanSupplier condition) throws InterruptedException {
-        long deadline = System.currentTimeMillis() + 5_000;
+        long deadline = System.currentTimeMillis() + 10_000;
         while (!condition.getAsBoolean()) {
             if (System.currentTimeMillis() > deadline) {
-                throw new AssertionError("condition not met within 5s");
+                throw new AssertionError("condition not met within 10s");
             }
             Thread.sleep(10);
         }
     }
 
-    /** 假仓库：可以让它挂掉，或者让接下来几次调用失败；和真仓库一样按 request_id 去重。 */
+    /** 假仓库：可以让它挂掉；和真仓库一样按 request_id 去重。 */
     static final class FlakyRepository extends UsageLogRepository {
         volatile boolean down;
-        final AtomicInteger failNext = new AtomicInteger();
         final AtomicInteger calls = new AtomicInteger();
         final AtomicInteger billedMicros = new AtomicInteger();
         final Map<String, UsageRecord> saved = java.util.Collections.synchronizedMap(new LinkedHashMap<>());
@@ -168,17 +210,17 @@ class UsageLogWriterTests {
         @Override
         public int saveBatch(List<UsageRecord> batch) {
             calls.incrementAndGet();
-            if (down || failNext.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+            if (down) {
                 throw new DataAccessResourceFailureException("database is down");
             }
-            List<UsageRecord> fresh = new ArrayList<>();
+            int fresh = 0;
             for (UsageRecord r : batch) {
                 if (saved.putIfAbsent(r.requestId(), r) == null) {
-                    fresh.add(r);
+                    fresh++;
                     billedMicros.addAndGet((int) r.costMicros());
                 }
             }
-            return fresh.size();
+            return fresh;
         }
     }
 }

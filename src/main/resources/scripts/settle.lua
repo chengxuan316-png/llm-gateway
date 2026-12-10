@@ -3,7 +3,8 @@
 -- KEYS[1] 准入时所在窗口的 TPM 计数   KEYS[2] 余额   KEYS[3] 这个请求的预扣记录
 -- KEYS[4] 这个请求"已经记进 Redis 余额"的标记（和 reconcile.lua 共用）
 -- ARGV[1] token 修正量 = 实际 - 预占（通常是负数，也就是退回多占的）
--- ARGV[2] 实际费用   ARGV[3] 是否计费（1/0）   ARGV[4] 标记保留多久（毫秒）
+-- KEYS[5] 在途预扣登记表
+-- ARGV[2] 实际费用   ARGV[3] 是否计费（1/0）   ARGV[4] 标记保留多久（毫秒）   ARGV[5] 请求 ID
 --
 -- 结算完留下标记：脚本在 Redis 里执行成功、但网关这边超时以为失败时，这个请求会被标成待对账，
 -- 对账看到标记就跳过，不会再扣一次。
@@ -29,4 +30,5 @@ if ARGV[3] == '1' and redis.call('EXISTS', KEYS[4]) == 0 then
     redis.call('DEL', KEYS[3])
     redis.call('SET', KEYS[4], '1', 'PX', ARGV[4])
 end
+redis.call('ZREM', KEYS[5], ARGV[5])
 return 0

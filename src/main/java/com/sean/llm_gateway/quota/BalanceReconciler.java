@@ -27,6 +27,8 @@ import jakarta.annotation.PreDestroy;
  * 补完清掉标记。每条按请求 ID 幂等（Redis 里留"已对账"标记），所以重复对账不会重复扣钱；
  * 只按单个请求调整余额，不拿数据库余额覆盖 Redis，所以还在进行中的请求的预扣不受影响。
  *
+ * 同一个循环里还退回过期的预扣（{@link QuotaService#releaseExpired}）：进程被强杀时在途请求的预扣。
+ *
  * Redis 熔断时不跑：本来就连不上，等它半开、恢复了再说。
  */
 @Component
@@ -40,6 +42,7 @@ public class BalanceReconciler {
     private final com.sean.llm_gateway.resilience.RedisGuard redisGuard;
     private final Duration interval;
     private final Counter reconciled;
+    private final Counter releasedReservations;
     private volatile boolean running = true;
     private Thread worker;
 
@@ -52,6 +55,8 @@ public class BalanceReconciler {
         this.interval = properties.quota().reconcileInterval();
         this.reconciled = Counter.builder("gateway.quota.reconciled")
                 .description("Requests whose cost was carried into Redis after an outage").register(meters);
+        this.releasedReservations = Counter.builder("gateway.quota.reservations.released")
+                .description("Reservations refunded because their request never settled").register(meters);
         Gauge.builder("gateway.quota.reconcile.pending", usage, UsageLogRepository::pendingCount).register(meters);
     }
 
@@ -63,6 +68,8 @@ public class BalanceReconciler {
                     Thread.sleep(interval);
                     if (!"OPEN".equals(redisGuard.state())) {
                         reconcileOnce();
+                        QuotaService.Released released = quota.releaseExpired(System.currentTimeMillis());
+                        releasedReservations.increment(released.reservations());
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();

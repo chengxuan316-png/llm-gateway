@@ -70,6 +70,7 @@ class Call:
     outcome: str = "pending"      # ok | partial | http_<code> | conn_error | timeout
     request_id: Optional[str] = None
     detail: str = ""
+    latency_ms: float = 0.0
 
 
 @dataclass
@@ -80,6 +81,9 @@ class Run:
     calls: List[Call] = field(default_factory=list)
     events: List[str] = field(default_factory=list)
     procs: Dict[str, subprocess.Popen] = field(default_factory=dict)
+    gateway_args: List[str] = field(default_factory=list)
+    jar: Optional[str] = None
+    journal_root: Optional[Path] = None
 
     def log(self, msg: str) -> None:
         line = f"[{time.time() - self.t0:6.1f}s] {msg}" if self.t0 else msg
@@ -111,15 +115,15 @@ def start_mock(run: Run, port: int) -> None:
 
 
 def start_gateway(run: Run, name: str, port: int) -> None:
-    jar = sorted(glob.glob(str(ROOT / "target" / "llm-gateway-*.jar")))[-1]
-    spill = run.out / f"spill-{name}"
-    spill.mkdir(exist_ok=True)
+    jar = run.jar or sorted(glob.glob(str(ROOT / "target" / "llm-gateway-*.jar")))[-1]
     log = open(run.out / f"gateway-{name}.log", "a")
     env = {**os.environ, "GATEWAY_ADMIN_TOKEN": ADMIN_TOKEN}
     run.procs[name] = subprocess.Popen(
         ["java", "-jar", jar, f"--server.port={port}",
-         f"--gateway.quota.usage-spill-dir={spill}",
-         "--gateway.quota.usage-spill-replay-interval=5s"],
+         f"--gateway.quota.usage-journal-dir={(run.journal_root or run.out) / f'journal-{name}'}",
+         f"--gateway.quota.usage-legacy-spill-dir={run.out / 'no-legacy'}",
+         # 被 kill -9 的实例上的在途预扣，20 秒后退回（默认 15 分钟，测试等不了）
+         "--gateway.quota.reservation-timeout=20s", *run.gateway_args],
         cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
 
 
@@ -183,6 +187,7 @@ async def worker(run: Run, client: httpx.AsyncClient, keys: List[dict], end: flo
         run.calls.append(call)
         body = {"model": MODEL, "stream": stream, "max_tokens": 32,
                 "messages": [{"role": "user", "content": "hi"}]}
+        sent = time.perf_counter()
         try:
             async with client.stream("POST", f"http://localhost:{port}/v1/chat/completions", json=body,
                                      headers={"Authorization": f"Bearer {key['key']}"}) as response:
@@ -200,6 +205,7 @@ async def worker(run: Run, client: httpx.AsyncClient, keys: List[dict], end: flo
         except httpx.HTTPError as error:
             call.outcome, call.detail = "conn_error", type(error).__name__
             await asyncio.sleep(0.2)  # a dead instance answers instantly; don't spin
+        call.latency_ms = (time.perf_counter() - sent) * 1000
 
 
 async def drive(run: Run, keys: List[dict], concurrency: int) -> None:
@@ -211,21 +217,43 @@ async def drive(run: Run, keys: List[dict], concurrency: int) -> None:
 
 # ------------------------------------------------------------------ settle and check
 
-def settle(run: Run, key_ids: List[int], timeout: float = 120) -> None:
-    """Wait until nothing is queued, spilled or awaiting reconciliation, and the row count is stable."""
+def metric(port: int, name: str) -> Dict[str, float]:
+    """Samples of one metric from an instance's /actuator/prometheus, keyed by their label string."""
+    try:
+        text = httpx.get(f"http://localhost:{port}/actuator/prometheus", timeout=2).text
+    except httpx.HTTPError:
+        return {}
+    samples = {}
+    for line in text.splitlines():
+        if line.startswith(name):
+            labels, _, value = line.rpartition(" ")
+            samples[labels[len(name):]] = float(value)
+    return samples
+
+
+def journal_lag() -> float:
+    return sum(sum(metric(port, "gateway_usage_journal_lag_bytes").values()) for port in (8081, 8082))
+
+
+def reservations(key_ids: List[int]) -> int:
+    return sum(int(sh("docker", "exec", REDIS, "redis-cli", "ZCARD", f"gw:{{k{k}}}:resv") or 0) for k in key_ids)
+
+
+def settle(run: Run, key_ids: List[int], timeout: float = 150) -> None:
+    """Wait until the journals are drained, nothing awaits reconciliation, no reservation is
+    in flight, and the row count has been stable for a while."""
     ids = ",".join(map(str, key_ids))
     last, stable_since, deadline = None, time.time(), time.time() + timeout
     while time.time() < deadline:
         rows, pending = sql(f"SELECT COUNT(*), COALESCE(SUM(redis_pending),0) FROM usage_logs WHERE key_id IN ({ids})")[0]
-        spilled = sum(len(list(p.glob("*"))) for p in run.out.glob("spill-*"))
-        state = (rows, pending, spilled)
+        state = (rows, pending, journal_lag(), reservations(key_ids))
         if state != last:
             last, stable_since = state, time.time()
-        if pending == "0" and spilled == 0 and time.time() - stable_since > 8:
-            run.log(f"settled: rows={rows} pending=0 spill files=0")
+        if pending == "0" and state[2] == 0 and state[3] == 0 and time.time() - stable_since > 8:
+            run.log(f"settled: rows={rows} pending=0 journal lag=0 reservations in flight=0")
             return
         time.sleep(1)
-    run.log(f"NOT settled after {timeout}s: rows/pending/spill={last}")
+    run.log(f"NOT settled after {timeout}s: rows/pending/journal lag/reservations={last}")
 
 
 def check(run: Run, keys: List[dict]) -> dict:
@@ -261,6 +289,12 @@ def check(run: Run, keys: List[dict]) -> dict:
 
     print("\n==== result:", run.scenario, "====")
     print("client calls:", len(run.calls), outcomes)
+    for kind, stream in (("non-stream", False), ("stream", True)):
+        lat = sorted(c.latency_ms for c in ok if c.stream == stream)
+        if lat:
+            pct = lambda q: lat[min(len(lat) - 1, int(q * len(lat)))]
+            print(f"latency {kind:<10} p50 {pct(.5):6.1f} ms  p99 {pct(.99):6.1f} ms  (n={len(lat)})")
+            report[f"latency_{kind}"] = {"p50": pct(.5), "p99": pct(.99), "n": len(lat)}
     print("usage rows:", len(rows), "| rows for requests the client never got headers for:", len(unseen_rows))
     by_instance: Dict[str, int] = {}
     for c in missing:
@@ -288,12 +322,22 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--scenario", choices=sorted(SCENARIOS), default="none")
     parser.add_argument("--concurrency", type=int, default=30)
+    parser.add_argument("--gateway-arg", action="append", default=[],
+                        help="extra argument for both gateway instances, e.g. --gateway-arg=--gateway.quota.usage-journal-fsync-interval=0")
+    parser.add_argument("--label", default="", help="suffix for the output directory")
+    parser.add_argument("--journal-root", type=Path,
+                        help="put the journals somewhere else, e.g. /dev/shm to take the disk out of the picture")
+    parser.add_argument("--jar", help="gateway jar to run instead of target/ (for A/B against an older build)")
     args = parser.parse_args()
 
-    out = ROOT / "chaos" / "out" / args.scenario
+    out = ROOT / "chaos" / "out" / (args.scenario + (f"-{args.label}" if args.label else ""))
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    run = Run(args.scenario, out)
+    journal_root = None
+    if args.journal_root:
+        journal_root = args.journal_root / f"chaos-{args.scenario}-{args.label}"
+        shutil.rmtree(journal_root, ignore_errors=True)
+    run = Run(args.scenario, out, gateway_args=args.gateway_arg, jar=args.jar, journal_root=journal_root)
     try:
         start_mock(run, 9000)
         start_mock(run, 9001)
@@ -309,6 +353,12 @@ def main() -> int:
         run.log(f"load: {args.concurrency} clients for {DURATION[args.scenario]}s against :8081 and :8082")
         asyncio.run(drive(run, keys, args.concurrency))
         run.log("load done")
+        for name, port in (("a", 8081), ("b", 8082)):
+            appended = metric(port, "gateway_usage_journal_append_seconds")
+            quantiles = {k: v * 1e6 for k, v in appended.items() if "quantile" in k}
+            if quantiles:
+                run.log(f"journal append on {name} (µs): " + ", ".join(
+                    f"p{float(k.split('quantile=\"')[1].split('\"')[0]) * 100:g} {v:.0f}" for k, v in sorted(quantiles.items())))
         if run.procs["b"].poll() is not None:
             run.log("instance b is down at the end of the load")
         settle(run, [k["id"] for k in keys])

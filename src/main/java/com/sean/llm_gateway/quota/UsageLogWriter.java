@@ -1,235 +1,381 @@
 package com.sean.llm_gateway.quota;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Stream;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import com.sean.llm_gateway.config.GatewayProperties;
 
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * 用量日志的异步批量写入：请求线程只把记录放进内存队列就返回，后台一个线程攒批写库。
+ * 用量日志：请求线程把记录追加进本地预写日志（{@link UsageJournal}），后台线程从日志里按顺序读出来批量写库。
  *
- * 为什么不在请求里直接写库：每个请求多一次数据库写入，既拖慢响应，也会在高并发时压垮数据库。
- * 攒批之后，几百条日志只需要一次插入，数据库压力降一到两个数量级。
+ * 为什么不在请求里直接写库：每个请求多一次数据库往返，既拖慢响应，也会在高并发时压垮数据库。
+ * 攒批之后几百条只要一次插入：凑满一批就立刻写，凑不满就每隔 flushInterval 写一次。
  *
- * 攒批规则：凑满 batchSize 条，或者第一条记录已经等了 flushInterval，哪个先到就写一批。
+ * 不丢、不重：
+ * - 不丢：记录先进本地文件，再写库。数据库挂多久，日志就积压多久，恢复后从断点接着写；
+ *   进程被 kill -9，重启后从检查点接着读。磁盘写不进去是唯一会丢的情况，单独计数告警
+ * - 不重：检查点（读到哪个段的哪个位置）只在写库成功后才前进。"写库成功、检查点还没存"时崩了，
+ *   重启后会把这一批再写一遍，由 UsageLogRepository 按 request_id 去重。至少一次投递 + 幂等写入
  *
- * 用量日志就是账单，写库失败不能一丢了之。失败时分三层处理：
- *   1. 重试：指数退避重试几次（200ms、400ms、800ms），扛住数据库主从切换、网络抖动这类短暂故障
- *   2. 落盘：重试还不行，说明数据库是真挂了，把这一批写到本地文件（UsageSpillStore）
- *   3. 补写：后台线程定期检查，数据库恢复后把落盘的文件补写进去，写成功才删文件
- * 同一批可能被写两次（比如事务已提交但回包丢了，或者补写后删文件前进程崩了），
- * 由 UsageLogRepository 按 request_id 去重保证只记一次账。
+ * 这取代了原来的"内存队列 → 重试 → 落盘 → 补写"：混沌测试证明数据库挂住（而不是快速报错）时，
+ * 每次重试都要等 30 秒拿连接超时，第一批要 2 分钟才落盘，这期间内存队列早就满了、开始丢记录。
  *
- * 仍然会丢数据的情况（都有指标可以告警）：
- * - 内存队列满了：为了不阻塞请求，直接丢弃，gateway.usage.dropped 计数
- * - 进程被强杀（kill -9）：队列里还没落盘的记录会丢。正常停机时 @PreDestroy 会把队列写完或落盘。
- *   要彻底解决只能把队列换成 Kafka / RocketMQ 这类持久化消息队列
+ * 局限：日志在本机磁盘上。一台机器连盘一起没了，它上面还没写库的记录就没了（通常只有几百毫秒的量）；
+ * 一个实例永久下线时，它目录里剩下的记录要由新实例挂载同一个目录接着写（比如 K8s StatefulSet 的持久卷）。
  */
 @Component
 public class UsageLogWriter {
 
     private static final Logger log = LoggerFactory.getLogger(UsageLogWriter.class);
+    private static final int READ_CHUNK = 1 << 20;
+    private static final long MAX_BACKOFF_MILLIS = 5_000;
 
     private final UsageLogRepository repository;
-    private final UsageSpillStore spillStore;
-    private final BlockingQueue<UsageRecord> queue;
+    private final JsonMapper json;
+    private final UsageJournal journal;
+    private final Path checkpointFile;
+    private final Path legacySpillDir;
     private final int batchSize;
-    private final Duration flushInterval;
-    private final int retryAttempts;
-    private final Duration retryBackoff;
-    private final long replayIntervalNanos;
-    private final AtomicLong dropped = new AtomicLong();
-    private final AtomicLong spilledRecords = new AtomicLong();
-    private final AtomicInteger pendingSpillFiles = new AtomicInteger();
-    private volatile boolean running = true;
-    private Thread worker;
-    private long nextReplayNanos;
+    private final Duration idlePoll;
+    private final Timer appendTimer;
+    private final Counter appendFailures;
+    private final Counter badLines;
 
+    private volatile Position position;
+    private volatile boolean stopping;
+    private Thread worker;
+
+    /** 消费到哪里：段序号 + 段内字节偏移。 */
+    record Position(long seq, long offset) {
+    }
+
+    private record Batch(List<UsageRecord> records, Position end) {
+    }
+
+    @Autowired
     public UsageLogWriter(UsageLogRepository repository, GatewayProperties properties, MeterRegistry meters,
-                          JsonMapper jsonMapper) {
-        GatewayProperties.Quota quota = properties.quota();
+                          JsonMapper json) {
+        this(repository, json, meters, Path.of(properties.quota().usageJournalDir()),
+                properties.quota().usageJournalSegmentSize().toBytes(),
+                properties.quota().usageJournalFsyncInterval(),
+                properties.quota().usageBatchSize(), properties.quota().usageFlushInterval(),
+                Path.of(properties.quota().usageLegacySpillDir()));
+    }
+
+    UsageLogWriter(UsageLogRepository repository, JsonMapper json, MeterRegistry meters, Path journalDir,
+                   long segmentBytes, Duration fsyncInterval, int batchSize, Duration idlePoll, Path legacySpillDir) {
         this.repository = repository;
-        this.spillStore = new UsageSpillStore(Path.of(quota.usageSpillDir()), jsonMapper);
-        this.queue = new ArrayBlockingQueue<>(quota.usageQueueCapacity());
-        this.batchSize = quota.usageBatchSize();
-        this.flushInterval = quota.usageFlushInterval();
-        this.retryAttempts = quota.usageRetryAttempts();
-        this.retryBackoff = quota.usageRetryBackoff();
-        this.replayIntervalNanos = quota.usageSpillReplayInterval().toNanos();
-        // 队列积压说明写库跟不上；丢弃数 > 0 就该告警，因为丢的是计费数据；
-        // 待补写文件数 > 0 说明数据库出过问题，余额暂时没扣，恢复后会自动补上
-        Gauge.builder("gateway.usage.queue.size", queue, BlockingQueue::size).register(meters);
-        Gauge.builder("gateway.usage.dropped", dropped, AtomicLong::get).register(meters);
-        Gauge.builder("gateway.usage.spilled", spilledRecords, AtomicLong::get).register(meters);
-        Gauge.builder("gateway.usage.spill.pending.files", pendingSpillFiles, AtomicInteger::get).register(meters);
+        this.json = json;
+        this.journal = new UsageJournal(journalDir, segmentBytes, fsyncInterval);
+        this.checkpointFile = journalDir.resolve("checkpoint");
+        this.legacySpillDir = legacySpillDir;
+        this.batchSize = batchSize;
+        this.idlePoll = idlePoll;
+        this.position = loadCheckpoint();
+        // 追加耗时就是这套方案加在每个请求上的成本，要能看到 p99
+        this.appendTimer = Timer.builder("gateway.usage.journal.append")
+                .description("Time a request thread spends appending its usage record to the local journal")
+                .publishPercentiles(0.5, 0.99, 0.999).register(meters);
+        // 大于 0 必须告警：这是磁盘写不进去、真正丢了的账单
+        this.appendFailures = Counter.builder("gateway.usage.journal.append.failures").register(meters);
+        this.badLines = Counter.builder("gateway.usage.journal.bad.lines").register(meters);
+        // 积压的字节数：数据库挂了它就涨，恢复后应该降回 0
+        Gauge.builder("gateway.usage.journal.lag.bytes", this, UsageLogWriter::lagBytes).register(meters);
     }
 
     @PostConstruct
     void start() {
-        pendingSpillFiles.set(spillStore.pending().size());
-        nextReplayNanos = System.nanoTime(); // 启动后第一轮就检查一次：上次停机前可能落过盘
+        importLegacySpill();
         worker = Thread.ofVirtual().name("usage-log-writer").start(this::run);
     }
 
-    /** 请求线程调用，永不阻塞。 */
+    /**
+     * 请求线程调用。返回时记录已经在本地日志里（内核页缓存），进程被强杀也不会丢。不碰数据库，不会因为数据库慢而阻塞。
+     */
     public void submit(UsageRecord record) {
-        if (!queue.offer(record)) {
-            long total = dropped.incrementAndGet();
-            log.error("usage log queue full, dropped record {} for key {} (total dropped: {})",
-                    record.requestId(), record.keyId(), total);
+        long started = System.nanoTime();
+        try {
+            journal.append(json.writeValueAsBytes(record));
+        } catch (RuntimeException e) {
+            appendFailures.increment();
+            log.error("could not append usage record {} for key {} (cost {} micros) to the journal: {}",
+                    record.requestId(), record.keyId(), record.costMicros(), e.getMessage());
+        } finally {
+            appendTimer.record(System.nanoTime() - started, java.util.concurrent.TimeUnit.NANOSECONDS);
         }
     }
 
-    public long droppedCount() {
-        return dropped.get();
-    }
-
-    public int pendingSpillFiles() {
-        return pendingSpillFiles.get();
-    }
-
     private void run() {
-        while (running) {
+        long backoff = 200;
+        while (true) {
             try {
-                if (System.nanoTime() - nextReplayNanos >= 0) {
-                    replaySpilled();
-                    nextReplayNanos = System.nanoTime() + replayIntervalNanos;
-                }
-                UsageRecord first = queue.poll(500, TimeUnit.MILLISECONDS);
-                if (first == null) {
+                Batch batch = read(position);
+                if (batch.records().isEmpty()) {
+                    if (!batch.end().equals(position)) {
+                        advance(batch.end()); // 跳过了坏行、或读完了一个旧段
+                        continue;
+                    }
+                    if (stopping) {
+                        return;
+                    }
+                    Thread.sleep(idlePoll);
                     continue;
                 }
-                List<UsageRecord> batch = new ArrayList<>(batchSize);
-                batch.add(first);
-                long deadline = System.nanoTime() + flushInterval.toNanos();
-                while (batch.size() < batchSize) {
-                    long remaining = deadline - System.nanoTime();
-                    if (remaining <= 0) {
-                        break;
+                try {
+                    repository.saveBatch(batch.records());
+                } catch (RuntimeException e) {
+                    // 数据库不可用：记录还在日志里，什么都不会丢，等一会儿从同一个位置重试
+                    log.warn("failed to write {} usage records, retrying in {}ms ({} bytes waiting in the journal): {}",
+                            batch.records().size(), backoff, lagBytes(), e.getMessage());
+                    if (stopping) {
+                        return;
                     }
-                    UsageRecord next = queue.poll(remaining, TimeUnit.NANOSECONDS);
-                    if (next == null) {
-                        break;
-                    }
-                    batch.add(next);
-                    queue.drainTo(batch, batchSize - batch.size()); // 一次性拿走已经在排队的
+                    Thread.sleep(backoff);
+                    backoff = Math.min(backoff * 2, MAX_BACKOFF_MILLIS);
+                    continue;
                 }
-                write(batch);
+                backoff = 200;
+                advance(batch.end());
+                if (batch.records().size() < batchSize && !stopping) {
+                    // 没有积压：等一会儿攒一批再写。不等的话，持续有流量时每轮只写几条，
+                    // 数据库被成千上万个小事务压着（混沌测试里吞吐因此掉了约 25%）
+                    Thread.sleep(idlePoll);
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
             } catch (RuntimeException e) {
                 // 后台线程不能因为一个意外异常就退出，否则之后所有用量日志都没人写了
                 log.error("usage log writer loop failed, continuing", e);
-            }
-        }
-    }
-
-    /** 写一批：先带退避地重试，还不行就落盘。 */
-    private void write(List<UsageRecord> batch) {
-        if (!saveWithRetry(batch)) {
-            spill(batch);
-        }
-    }
-
-    private boolean saveWithRetry(List<UsageRecord> batch) {
-        long backoffMillis = retryBackoff.toMillis();
-        for (int attempt = 0; ; attempt++) {
-            try {
-                repository.saveBatch(batch);
-                return true;
-            } catch (RuntimeException e) {
-                if (attempt >= retryAttempts) {
-                    log.error("failed to write {} usage records after {} attempts: {}",
-                            batch.size(), attempt + 1, e.getMessage());
-                    return false;
-                }
-                log.warn("failed to write {} usage records (attempt {}), retrying in {}ms: {}",
-                        batch.size(), attempt + 1, backoffMillis, e.getMessage());
                 try {
-                    Thread.sleep(backoffMillis);
+                    Thread.sleep(backoff);
                 } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    return false;
+                    return;
                 }
-                backoffMillis *= 2;
             }
         }
     }
 
-    private void spill(List<UsageRecord> batch) {
+    /** 写库成功之后才前进：先存检查点，再删掉已经完全消费的段。 */
+    private void advance(Position to) {
+        saveCheckpoint(to);
+        position = to;
         try {
-            Path file = spillStore.spill(batch);
-            spilledRecords.addAndGet(batch.size());
-            pendingSpillFiles.incrementAndGet();
-            log.error("database unavailable, spilled {} usage records to {}; will replay when it recovers",
-                    batch.size(), file);
+            for (long seq : UsageJournal.segments(journal.dir())) {
+                if (seq < to.seq()) {
+                    Files.deleteIfExists(journal.file(seq));
+                }
+            }
+        } catch (IOException e) {
+            log.warn("could not delete consumed journal segments: {}", e.getMessage());
+        }
+    }
+
+    /** 从 from 开始最多读 batchSize 条完整记录。 */
+    Batch read(Position from) {
+        List<UsageRecord> records = new ArrayList<>();
+        long seq = from.seq();
+        long offset = from.offset();
+        try {
+            while (records.size() < batchSize) {
+                if (!Files.exists(journal.file(seq))) {
+                    Long next = nextSegment(seq);
+                    if (next == null) {
+                        break;
+                    }
+                    seq = next;
+                    offset = 0;
+                    continue;
+                }
+                long end = journal.readableEnd(seq);
+                if (offset >= end) {
+                    if (seq == journal.activeSeq()) {
+                        break; // 读到最新了
+                    }
+                    Long next = nextSegment(seq);
+                    if (next == null) {
+                        break;
+                    }
+                    seq = next;
+                    offset = 0;
+                    continue;
+                }
+                ByteBuffer chunk = ByteBuffer.allocate((int) Math.min(READ_CHUNK, end - offset));
+                try (FileChannel channel = FileChannel.open(journal.file(seq), StandardOpenOption.READ)) {
+                    while (chunk.hasRemaining() && channel.read(chunk, offset + chunk.position()) > 0) {
+                        // 读满这一块
+                    }
+                }
+                byte[] bytes = chunk.array();
+                int length = chunk.position();
+                int lineStart = 0;
+                for (int i = 0; i < length && records.size() < batchSize; i++) {
+                    if (bytes[i] != '\n') {
+                        continue;
+                    }
+                    parse(bytes, lineStart, i - lineStart, seq, offset + lineStart).ifPresent(records::add);
+                    lineStart = i + 1;
+                }
+                offset += lineStart;
+                if (lineStart == 0 && offset + length >= end) {
+                    // 段末尾没有换行的半行：上次进程死在写这一行的时候。正在写的段不会出现（只读到完整写入的位置）
+                    log.warn("skipping {} bytes of a torn last line in journal segment {}", end - offset, seq);
+                    offset = end;
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return new Batch(records, new Position(seq, offset));
+    }
+
+    private java.util.Optional<UsageRecord> parse(byte[] bytes, int start, int length, long seq, long at) {
+        if (length == 0) {
+            return java.util.Optional.empty();
+        }
+        try {
+            return java.util.Optional.of(json.readValue(bytes, start, length, UsageRecord.class));
         } catch (RuntimeException e) {
-            // 数据库和本地磁盘同时不可用：这一批只能丢了，必须告警
-            long total = dropped.addAndGet(batch.size());
-            log.error("could not spill {} usage records, dropped (total dropped: {})", batch.size(), total, e);
+            // 坏行不能卡住后面所有记录：原样存到一边留给人工处理，继续往下读
+            badLines.increment();
+            log.error("unreadable usage record at journal segment {} offset {}, moved to bad-lines.jsonl", seq, at, e);
+            try {
+                Files.write(journal.dir().resolve("bad-lines.jsonl"),
+                        (new String(bytes, start, length, StandardCharsets.UTF_8) + "\n").getBytes(StandardCharsets.UTF_8),
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (IOException io) {
+                log.error("could not save the unreadable line either", io);
+            }
+            return java.util.Optional.empty();
         }
     }
 
-    /**
-     * 把落盘的文件按时间顺序补写进数据库。某个文件补写失败说明数据库还没恢复，
-     * 停下来等下一轮，不继续试后面的文件（保持顺序，也避免数据库没恢复时白白重试一大堆）。
-     */
-    void replaySpilled() {
-        List<Path> files = spillStore.pending();
-        for (Path file : files) {
-            List<UsageRecord> records;
-            try {
-                records = spillStore.read(file);
-            } catch (RuntimeException e) {
-                Path bad = spillStore.quarantine(file);
-                log.error("spilled usage file {} is unreadable, moved to {} for manual review", file, bad, e);
-                continue;
-            }
-            try {
-                int inserted = repository.saveBatch(records);
-                spillStore.delete(file);
-                log.info("replayed spilled usage file {}: {} records, {} newly written",
-                        file.getFileName(), records.size(), inserted);
-            } catch (RuntimeException e) {
-                log.warn("database still unavailable, {} spilled usage files waiting: {}",
-                        spillStore.pending().size(), e.getMessage());
-                break;
+    private Long nextSegment(long seq) throws IOException {
+        for (long candidate : UsageJournal.segments(journal.dir())) {
+            if (candidate > seq) {
+                return candidate;
             }
         }
-        if (!files.isEmpty()) {
-            pendingSpillFiles.set(spillStore.pending().size());
+        return null;
+    }
+
+    private Position loadCheckpoint() {
+        try {
+            if (Files.exists(checkpointFile)) {
+                String[] parts = Files.readString(checkpointFile).trim().split(" ");
+                return new Position(Long.parseLong(parts[0]), Long.parseLong(parts[1]));
+            }
+            List<Long> segments = UsageJournal.segments(journal.dir());
+            return new Position(segments.isEmpty() ? journal.activeSeq() : segments.getFirst(), 0);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
-    /** 正常停机：停止后台线程，把队列里剩下的记录写完（写不进去就落盘）再退出。 */
+    /** 原子写检查点：先写临时文件、fsync，再重命名。崩在中间只会留下旧的检查点，最多重放一批。 */
+    private void saveCheckpoint(Position to) {
+        try {
+            Path tmp = checkpointFile.resolveSibling("checkpoint.tmp");
+            try (FileChannel channel = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                    StandardOpenOption.TRUNCATE_EXISTING)) {
+                channel.write(StandardCharsets.UTF_8.encode(to.seq() + " " + to.offset()));
+                channel.force(false);
+            }
+            Files.move(tmp, checkpointFile, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** 还没写进数据库的字节数（日志积压）。 */
+    long lagBytes() {
+        try {
+            Position at = position;
+            long total = 0;
+            for (long seq : UsageJournal.segments(journal.dir())) {
+                if (seq >= at.seq()) {
+                    total += journal.readableEnd(seq) - (seq == at.seq() ? at.offset() : 0);
+                }
+            }
+            return total;
+        } catch (IOException e) {
+            return -1;
+        }
+    }
+
+    /** 旧版本的"落盘文件"：升级后第一次启动时导入日志，之后由日志统一写库。 */
+    private void importLegacySpill() {
+        if (!Files.isDirectory(legacySpillDir)) {
+            return;
+        }
+        try (Stream<Path> files = Files.list(legacySpillDir)) {
+            for (Path file : files.filter(p -> p.toString().endsWith(".jsonl")).sorted().toList()) {
+                int count = 0;
+                for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                    if (!line.isBlank()) {
+                        journal.append(line.getBytes(StandardCharsets.UTF_8));
+                        count++;
+                    }
+                }
+                journal.fsync();
+                Files.delete(file);
+                log.info("imported {} usage records from legacy spill file {}", count, file);
+            }
+        } catch (IOException e) {
+            log.error("could not import legacy spill files from {}", legacySpillDir, e);
+        }
+    }
+
+    /** 正常停机：给后台线程几秒把积压写完；写不完的留在日志里，下次启动接着写。 */
     @PreDestroy
     void stop() throws InterruptedException {
-        running = false;
+        stopping = true;
         if (worker != null) {
             worker.join(Duration.ofSeconds(5));
+            worker.interrupt();
+            worker.join(Duration.ofSeconds(1));
         }
-        List<UsageRecord> rest = new ArrayList<>();
-        queue.drainTo(rest);
-        for (int i = 0; i < rest.size(); i += batchSize) {
-            write(rest.subList(i, Math.min(rest.size(), i + batchSize)));
+        journal.close();
+    }
+
+    /** 测试用：模拟 kill -9。 */
+    void crashForTest() throws IOException {
+        if (worker != null) {
+            worker.interrupt();
+            try {
+                worker.join(Duration.ofSeconds(2));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
+        journal.abandonForTest();
+    }
+
+    Position position() {
+        return position;
     }
 }

@@ -289,8 +289,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "gateway_usage_queue_size",
-          "legendFormat": "usage log queue",
+          "expr": "gateway_usage_journal_lag_bytes",
+          "legendFormat": "usage journal lag (bytes)",
           "refId": "B"
         },
         {
@@ -298,8 +298,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "gateway_usage_dropped",
-          "legendFormat": "usage logs dropped",
+          "expr": "gateway_usage_journal_append_failures_total",
+          "legendFormat": "usage records lost",
           "refId": "C"
         }
       ],

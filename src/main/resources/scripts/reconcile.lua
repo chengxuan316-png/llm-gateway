@@ -11,8 +11,8 @@
 --
 -- 不会用数据库余额覆盖 Redis：那会抹掉还在进行中的请求的预扣。
 --
--- KEYS[1] 余额   KEYS[2] 预扣记录   KEYS[3] 已对账标记
--- ARGV[1] 实际费用   ARGV[2] 标记保留多久（毫秒）
+-- KEYS[1] 余额   KEYS[2] 预扣记录   KEYS[3] 已对账标记   KEYS[4] 在途预扣登记表
+-- ARGV[1] 实际费用   ARGV[2] 标记保留多久（毫秒）   ARGV[3] 请求 ID
 
 if redis.call('EXISTS', KEYS[3]) == 1 then
     return 0
@@ -28,5 +28,6 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
 end
 -- 余额不在 Redis 里：下次准入会从数据库加载，而数据库已经包含这笔费用，什么都不用补
 redis.call('DEL', KEYS[2])
+redis.call('ZREM', KEYS[4], ARGV[3])
 redis.call('SET', KEYS[3], 1, 'PX', tonumber(ARGV[2]))
 return 1
