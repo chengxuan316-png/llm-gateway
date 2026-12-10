@@ -55,6 +55,11 @@ public class OpenAiAdapter implements ProviderAdapter {
             ObjectNode options = existing instanceof ObjectNode o ? o : request.putObject("stream_options");
             options.put("include_usage", true);
         }
+        route.requestDefaults().forEach((field, value) -> {
+            if (!request.has(field)) {
+                request.put(field, value);
+            }
+        });
         String limitField = route.provider().maxTokensField();
         if (StringUtils.hasText(limitField)) {
             // 同一个意思两个名字：客户端传哪个都行，改写成这个上游认的那个（OpenAI 新模型收到 max_tokens 会直接 400）

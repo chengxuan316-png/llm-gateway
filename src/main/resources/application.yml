@@ -130,3 +130,7 @@ gateway:
     gpt:
       provider: openai
       upstream-model: ${OPENAI_MODEL:}
+      # 新一代 OpenAI 模型默认开推理，而 chat/completions 上推理和工具调用不能同时用：替客户端关掉。
+      # 客户端自己传了 reasoning_effort 就以客户端为准
+      request-defaults:
+        reasoning_effort: none

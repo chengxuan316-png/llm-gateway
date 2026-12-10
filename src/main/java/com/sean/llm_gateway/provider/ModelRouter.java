@@ -66,7 +66,7 @@ public class ModelRouter {
             }
             String upstreamModel = StringUtils.hasText(target.upstreamModel()) ? target.upstreamModel() : model;
             ResolvedRoute resolved = new ResolvedRoute(model, upstreamModel, target.provider(), provider,
-                    adapters.get(provider.type()), inputPrice, outputPrice);
+                    adapters.get(provider.type()), inputPrice, outputPrice, route.requestDefaults());
             return new RoutePlan.WeightedRoute(resolved, target.weight());
         }).toList();
 

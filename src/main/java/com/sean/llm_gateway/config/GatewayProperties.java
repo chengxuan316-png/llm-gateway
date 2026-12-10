@@ -56,9 +56,12 @@ public record GatewayProperties(
      * @param targets       多个上游
      * @param inputPrice    对外的输入单价，美元 / 每百万 token；不填表示免费。不管实际由哪个上游服务都按这个收
      * @param outputPrice   对外的输出单价，美元 / 每百万 token；不填表示免费
+     * @param requestDefaults 客户端没传时，网关替它补上的请求字段。用来吸收厂商之间的差异，
+     *                        比如某些 OpenAI 推理模型在 chat/completions 上带工具调用时必须 reasoning_effort=none。
+     *                        客户端自己传了就以客户端为准
      */
     public record ModelRoute(String provider, String upstreamModel, List<Target> targets,
-                             BigDecimal inputPrice, BigDecimal outputPrice) {
+                             BigDecimal inputPrice, BigDecimal outputPrice, Map<String, String> requestDefaults) {
     }
 
     /**

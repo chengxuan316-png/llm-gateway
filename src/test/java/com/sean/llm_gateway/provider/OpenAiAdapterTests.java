@@ -48,6 +48,19 @@ class OpenAiAdapterTests {
         assertThat(body.get("stream_options").get("include_usage").asBoolean()).isTrue();
     }
 
+    @Test
+    void requestDefaultsFillOnlyWhatTheClientLeftOut() {
+        GatewayProperties.Provider provider = new GatewayProperties.Provider(ProviderType.OPENAI, "http://upstream", null, null);
+        ResolvedRoute route = new ResolvedRoute("gpt", "upstream-model", "p", provider, adapter, BigDecimal.ZERO,
+                BigDecimal.ZERO, java.util.Map.of("reasoning_effort", "none"));
+
+        ObjectNode filled = adapter.upstreamBody(request("{\"model\":\"gpt\",\"tools\":[]}"), route, false);
+        assertThat(filled.get("reasoning_effort").asString()).isEqualTo("none");
+
+        ObjectNode kept = adapter.upstreamBody(request("{\"model\":\"gpt\",\"reasoning_effort\":\"high\"}"), route, false);
+        assertThat(kept.get("reasoning_effort").asString()).isEqualTo("high");
+    }
+
     private ObjectNode request(String text) {
         return (ObjectNode) json.readTree(text);
     }
