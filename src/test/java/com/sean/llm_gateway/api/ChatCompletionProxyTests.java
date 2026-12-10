@@ -27,6 +27,8 @@ class ChatCompletionProxyTests extends GatewayTestSupport {
         assertThat(response.body()).isEqualTo(StubUpstream.OPENAI_BODY);
         assertThat(upstream.lastPath).isEqualTo("/v1/chat/completions");
         assertThat(upstream.lastHeaders.getFirst("Authorization")).isEqualTo("Bearer sk-openai-secret");
+        assertThat(upstream.lastHeaders.getFirst("X-Request-Id"))
+                .isEqualTo(response.headers().firstValue("X-Request-Id").orElseThrow());
         JsonNode sent = json.readTree(upstream.lastRequestBody);
         assertThat(sent.get("model").asString()).isEqualTo("upstream-gpt"); // 对外名字被换成了上游的真实模型名
         assertThat(sent.has("stream_options")).isFalse();

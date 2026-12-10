@@ -193,7 +193,9 @@ public class ChatCompletionController {
             stats.attempts++;
             long started = System.nanoTime();
             try {
-                HttpResponse<InputStream> response0 = upstreamClient.send(candidate.request());
+                // 同一个请求 ID 带给上游：切换前后的每次尝试在上游日志里都能对回网关这条记录
+                HttpResponse<InputStream> response0 = upstreamClient.send(
+                        candidate.request().setHeader("X-Request-Id", stats.requestId));
                 int status = response0.statusCode();
                 if (isRetryable(status)) {
                     // 上游自身的问题（限流、过载、5xx）：记为失败，读出错误体留着，换下一个上游
