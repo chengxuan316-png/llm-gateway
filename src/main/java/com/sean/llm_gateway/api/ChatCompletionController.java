@@ -493,8 +493,12 @@ public class ChatCompletionController {
 
         /** data 已经是翻译后的 OpenAI 格式，所以对所有厂商都用同一套判断。 */
         void observeStreamData(String data, ChatCompletionController owner) {
-            // 带非空内容的 chunk：第一个用来算 TTFT，总数用来在没有 usage 时估算输出 token
-            if (data.contains("\"content\":\"") && !data.contains("\"content\":\"\"")) {
+            // 模型真正"开始输出"的 chunk：第一个用来算 TTFT，总数用来在没有 usage 时估算输出 token。
+            // 两种都算：带非空文字的，和带工具调用的。agent 的一轮回复经常只有工具调用、没有文字，
+            // 只看文字的话，这种请求的 TTFT 会是空的，客户端中途断开时输出 token 也会估成 0（少收钱）
+            boolean text = data.contains("\"content\":\"") && !data.contains("\"content\":\"\"");
+            boolean toolCall = data.contains("\"tool_calls\":[");
+            if (text || toolCall) {
                 contentChunks++;
                 if (firstTokenNanos < 0) {
                     firstTokenNanos = System.nanoTime();
