@@ -53,6 +53,9 @@ abstract class GatewayTestSupport {
         registry.add("gateway.models.gpt-test.input-price", () -> "1.0");
         registry.add("gateway.models.gpt-test.output-price", () -> "2.0");
         registry.add("gateway.quota.usage-flush-interval", () -> "100ms");
+        // 测试万一触发落盘，写到临时目录，不污染项目目录
+        registry.add("gateway.quota.usage-spill-dir",
+                () -> System.getProperty("java.io.tmpdir") + "/llm-gateway-test-spill-" + ProcessHandle.current().pid());
         registry.add("gateway.models.claude-test.provider", () -> "stub-anthropic");
         registry.add("gateway.models.claude-test.upstream-model", () -> "upstream-claude");
         registry.add("gateway.admin-token", () -> ADMIN_TOKEN);

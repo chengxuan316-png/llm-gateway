@@ -47,6 +47,10 @@ gateway:
     default-completion-tokens: 1024 # 请求没写 max_tokens 时，按这么多输出 token 预占和预扣
     usage-batch-size: 500           # 用量日志每批最多写多少条
     usage-flush-interval: 1s        # 不满一批时最长多久写一次
+    usage-retry-attempts: 3         # 写库失败重试 3 次，间隔 200ms、400ms、800ms
+    usage-retry-backoff: 200ms
+    usage-spill-dir: ${USAGE_SPILL_DIR:data/usage-spill}  # 重试也失败就落盘到这里，数据库恢复后补写
+    usage-spill-replay-interval: 30s
 
   # 一个请求最多尝试几个上游（失败切换）
   max-attempts: 3

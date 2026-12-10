@@ -3,8 +3,11 @@ package com.sean.llm_gateway.quota;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -40,16 +43,25 @@ public class UsageLogRepository {
      * 在同一个事务里：插入这一批日志，并按 key 汇总扣减数据库余额。
      * 同一个事务保证"日志写了、钱没扣"或"钱扣了、日志没写"都不会发生。
      * 按 key 汇总后再扣：一批里同一个 key 有 300 条记录，只需要更新 1 次，而不是 300 次。
+     *
+     * 幂等：同一条记录可能被写不止一次（写库失败重试、落盘后补写）。
+     * 最危险的情况是事务其实提交成功了，只是确认回包时网络断了，网关以为失败又写了一遍。
+     * 所以先查出这一批里哪些 request_id 已经在库里，只插入和扣费剩下的；
+     * request_id 上的唯一索引兜底，就算这里判断漏了，重复插入也会让整个事务回滚，不会多扣钱。
+     *
+     * @return 这次真正新写入的条数（已经存在而被跳过的不算）
      */
-    public void saveBatch(List<UsageRecord> batch) {
-        Map<Long, Long> costByKey = batch.stream()
-                .filter(r -> r.metered() && r.costMicros() > 0)
-                .collect(Collectors.groupingBy(UsageRecord::keyId, Collectors.summingLong(UsageRecord::costMicros)));
-        List<Object[]> deductions = new ArrayList<>();
-        costByKey.forEach((keyId, cost) -> deductions.add(new Object[] {cost, keyId}));
-
-        transaction.executeWithoutResult(status -> {
-            jdbc.batchUpdate(INSERT, batch, batch.size(), (ps, r) -> {
+    public int saveBatch(List<UsageRecord> batch) {
+        if (batch.isEmpty()) {
+            return 0;
+        }
+        Integer inserted = transaction.execute(status -> {
+            Set<String> existing = existingRequestIds(batch);
+            List<UsageRecord> fresh = batch.stream().filter(r -> !existing.contains(r.requestId())).toList();
+            if (fresh.isEmpty()) {
+                return 0;
+            }
+            jdbc.batchUpdate(INSERT, fresh, fresh.size(), (ps, r) -> {
                 ps.setString(1, r.requestId());
                 ps.setLong(2, r.keyId());
                 ps.setString(3, r.model());
@@ -69,10 +81,31 @@ public class UsageLogRepository {
                 ps.setInt(13, r.latencyMs());
                 ps.setTimestamp(14, Timestamp.valueOf(r.createdAt()));
             });
+            List<Object[]> deductions = deductions(fresh);
             if (!deductions.isEmpty()) {
                 jdbc.batchUpdate(DEDUCT, deductions);
             }
+            return fresh.size();
         });
+        return inserted == null ? 0 : inserted;
+    }
+
+    /** 一条 IN 查询找出这一批里已经写过的 request_id，走唯一索引。 */
+    private Set<String> existingRequestIds(List<UsageRecord> batch) {
+        List<String> ids = batch.stream().map(UsageRecord::requestId).distinct().toList();
+        String placeholders = String.join(",", Collections.nCopies(ids.size(), "?"));
+        return new HashSet<>(jdbc.queryForList(
+                "SELECT request_id FROM usage_logs WHERE request_id IN (" + placeholders + ")",
+                String.class, ids.toArray()));
+    }
+
+    private static List<Object[]> deductions(List<UsageRecord> records) {
+        Map<Long, Long> costByKey = records.stream()
+                .filter(r -> r.metered() && r.costMicros() > 0)
+                .collect(Collectors.groupingBy(UsageRecord::keyId, Collectors.summingLong(UsageRecord::costMicros)));
+        List<Object[]> deductions = new ArrayList<>();
+        costByKey.forEach((keyId, cost) -> deductions.add(new Object[] {cost, keyId}));
+        return deductions;
     }
 
     /** 某个 key 最近的请求记录，给管理接口用。 */

@@ -96,12 +96,20 @@ public record GatewayProperties(
      * @param usageQueueCapacity      用量日志内存队列的容量；满了会丢弃并告警，不阻塞请求
      * @param usageBatchSize          每批最多写多少条用量日志
      * @param usageFlushInterval      队列不满一批时，最长多久写一次库
+     * @param usageRetryAttempts      一批写库失败后最多重试几次（不含第一次）
+     * @param usageRetryBackoff       第一次重试前等多久，之后每次翻倍（指数退避）
+     * @param usageSpillDir           重试也失败时，这一批落到这个本地目录，数据库恢复后补写
+     * @param usageSpillReplayInterval 多久检查一次有没有待补写的文件
      */
     public record Quota(
             @DefaultValue("60s") Duration window,
             @DefaultValue("1024") int defaultCompletionTokens,
             @DefaultValue("10000") int usageQueueCapacity,
             @DefaultValue("500") int usageBatchSize,
-            @DefaultValue("1s") Duration usageFlushInterval) {
+            @DefaultValue("1s") Duration usageFlushInterval,
+            @DefaultValue("3") int usageRetryAttempts,
+            @DefaultValue("200ms") Duration usageRetryBackoff,
+            @DefaultValue("data/usage-spill") String usageSpillDir,
+            @DefaultValue("30s") Duration usageSpillReplayInterval) {
     }
 }
