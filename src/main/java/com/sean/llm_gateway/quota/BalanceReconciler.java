@@ -6,6 +6,7 @@ import java.util.List;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
 import com.sean.llm_gateway.config.GatewayProperties;
@@ -13,8 +14,6 @@ import com.sean.llm_gateway.config.GatewayProperties;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
-import jakarta.annotation.PostConstruct;
-import jakarta.annotation.PreDestroy;
 
 /**
  * Redis 恢复后，把降级期间漏掉的结算补进 Redis 余额。
@@ -30,9 +29,14 @@ import jakarta.annotation.PreDestroy;
  * 同一个循环里还退回过期的预扣（{@link QuotaService#releaseExpired}）：进程被强杀时在途请求的预扣。
  *
  * Redis 熔断时不跑：本来就连不上，等它半开、恢复了再说。
+ *
+ * 跟着容器的生命周期起停（SmartLifecycle），而不是 @PostConstruct 起一个线程就不管：
+ * Redis 连接工厂停了（关机，或者测试里 Spring 暂停暂时不用的上下文），这个循环也得停，
+ * 否则每一轮都会撞上"连接工厂已停止"，失败记进 Redis 熔断器，恢复后第一个请求就可能把熔断器打开。
+ * 阶段取默认的最大值：比 Redis 连接工厂晚启动、早停止。
  */
 @Component
-public class BalanceReconciler {
+public class BalanceReconciler implements SmartLifecycle {
 
     private static final Logger log = LoggerFactory.getLogger(BalanceReconciler.class);
     private static final int BATCH = 500;
@@ -43,7 +47,7 @@ public class BalanceReconciler {
     private final Duration interval;
     private final Counter reconciled;
     private final Counter releasedReservations;
-    private volatile boolean running = true;
+    private volatile boolean running;
     private Thread worker;
 
     public BalanceReconciler(UsageLogRepository usage, QuotaService quota,
@@ -60,8 +64,12 @@ public class BalanceReconciler {
         Gauge.builder("gateway.quota.reconcile.pending", usage, UsageLogRepository::pendingCount).register(meters);
     }
 
-    @PostConstruct
-    void start() {
+    @Override
+    public synchronized void start() {
+        if (running) {
+            return;
+        }
+        running = true;
         worker = Thread.ofVirtual().name("balance-reconciler").start(() -> {
             while (running) {
                 try {
@@ -112,12 +120,22 @@ public class BalanceReconciler {
         }
     }
 
-    @PreDestroy
-    void stop() throws InterruptedException {
+    @Override
+    public synchronized void stop() {
         running = false;
         if (worker != null) {
             worker.interrupt();
-            worker.join(Duration.ofSeconds(2));
+            try {
+                worker.join(Duration.ofSeconds(2));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            worker = null;
         }
+    }
+
+    @Override
+    public boolean isRunning() {
+        return running;
     }
 }
