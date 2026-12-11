@@ -1,5 +1,5 @@
 # 本地开发依赖：docker compose up -d 启动 MySQL 和 Redis，docker compose down 停止（加 -v 会连数据一起删）
-# 监控：docker compose --profile monitoring up -d 额外启动 Prometheus（:9090）和 Grafana（:3000，admin/admin）
+# 监控：docker compose --profile monitoring up -d 额外启动 Prometheus（:9090）、Tempo（调用链，OTLP 收 :4318）和 Grafana（:3000，admin/admin）
 services:
   mysql:
     image: mysql:8.4
@@ -36,6 +36,18 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"   # Linux 上也能访问宿主机（Mac 的 Docker 自带）
 
+  tempo:
+    image: grafana/tempo:2.8.2
+    profiles: [monitoring]
+    command: ["-config.file=/etc/tempo.yml"]
+    ports:
+      - "3200:3200"   # 查询 API（Grafana 用）
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP：网关和旅行后端把 span 发到这里
+    volumes:
+      - ./monitoring/tempo/tempo.yml:/etc/tempo.yml:ro
+      - tempo-data:/var/tempo
+
   grafana:
     image: grafana/grafana:12.1.0
     profiles: [monitoring]
@@ -49,6 +61,8 @@ services:
       - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       - prometheus
+      - tempo
 
 volumes:
   mysql-data:
+  tempo-data:

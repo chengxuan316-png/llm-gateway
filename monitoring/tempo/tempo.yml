@@ -1,0 +1,25 @@
+# Grafana Tempo，单进程，本地磁盘存储：只用于本机开发看调用链
+server:
+  http_listen_port: 3200
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        # 网关和旅行后端都用 OTLP over HTTP 发到 :4318；gRPC 也开着
+        http:
+          endpoint: 0.0.0.0:4318
+        grpc:
+          endpoint: 0.0.0.0:4317
+
+storage:
+  trace:
+    backend: local
+    local:
+      path: /var/tempo/blocks
+    wal:
+      path: /var/tempo/wal
+
+compactor:
+  compaction:
+    block_retention: 72h   # 本地只留三天

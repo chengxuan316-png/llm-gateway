@@ -9,6 +9,8 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 import com.sean.llm_gateway.api.ErrorResponses;
 
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -29,10 +31,16 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
 
     private final ApiKeyService apiKeyService;
     private final ErrorResponses errors;
+    private final ObservationRegistry observations;
 
     public ApiKeyAuthFilter(ApiKeyService apiKeyService, ErrorResponses errors) {
+        this(apiKeyService, errors, ObservationRegistry.NOOP);
+    }
+
+    public ApiKeyAuthFilter(ApiKeyService apiKeyService, ErrorResponses errors, ObservationRegistry observations) {
         this.apiKeyService = apiKeyService;
         this.errors = errors;
+        this.observations = observations;
     }
 
     @Override
@@ -47,13 +55,19 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
         String rawKey = header.substring(7).trim();
 
         Optional<ApiKeyInfo> key;
-        try {
+        // 调用链里单独一段：缓存没命中时要查 Redis 甚至 MySQL，慢了能看出来
+        Observation lookup = Observation.start("gateway.auth", observations);
+        try (Observation.Scope ignored = lookup.openScope()) {
             key = apiKeyService.authenticate(rawKey);
+            lookup.highCardinalityKeyValue("found", String.valueOf(key.isPresent()));
         } catch (ApiKeyCache.KeyLookupException e) {
             // Redis 和 MySQL 都查不了：不能放行（不能"失败就默认通过"），返回 503 让客户端稍后重试
             log.error("api key lookup failed", e.getCause());
+            lookup.error(e);
             errors.write(response, 503, "service_unavailable", "Authentication is temporarily unavailable", null);
             return;
+        } finally {
+            lookup.stop();
         }
         if (key.isEmpty()) {
             // 不区分"不存在""已禁用""已过期"：告诉攻击者具体原因等于帮他试探

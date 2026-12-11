@@ -34,6 +34,24 @@ management:
     web:
       exposure:
         include: health,prometheus
+  # 调用链追踪。trace ID 总会写进日志；设置 TRACING_EXPORT=true 才把 span 发给 Tempo
+  # （没开 Tempo 时导出器会一直报连不上，所以默认关）。本地开发全量采样，生产应调低
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLING:1.0}
+    export:
+      otlp:
+        enabled: ${TRACING_EXPORT:false}
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          endpoint: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
+  # OpenTelemetry 的 starter 会顺带开启 OTLP 指标推送（默认推到 localhost:4318）。指标已经走 Prometheus，关掉
+  otlp:
+    metrics:
+      export:
+        enabled: false
 
 gateway:
   # 管理接口（创建/禁用 key）的口令。不设置就关闭管理接口

@@ -1,7 +1,7 @@
 # 监控
 
 ```bash
-docker compose --profile monitoring up -d     # MySQL、Redis、Prometheus（:9090）、Grafana（:3000）
+docker compose --profile monitoring up -d     # MySQL、Redis、Prometheus（:9090）、Tempo（:3200，OTLP :4318）、Grafana（:3000）
 ./mvnw spring-boot:run
 ```
 
@@ -29,6 +29,30 @@ docker compose --profile monitoring up -d     # MySQL、Redis、Prometheus（:90
 | `resilience4j_circuitbreaker_state` | gauge | name, state | 每个上游和 Redis 的熔断状态 |
 
 以及 Spring Boot 自带的 JVM、Tomcat、HikariCP 连接池指标。
+
+## 调用链
+
+指标回答"整体慢不慢"，调用链回答"这一次为什么慢"。网关为每个请求记一棵 span 树，用 OTLP 发给 Tempo，在 Grafana 里看：
+
+```bash
+TRACING_EXPORT=true ./mvnw spring-boot:run    # 默认不导出：没开 Tempo 时导出器会一直报连不上
+```
+
+| span | 含义 | 标签 |
+|---|---|---|
+| `http post /v1/chat/completions` | 整个请求（Spring MVC 自动建） | `gateway.request_id`、`gateway.model`、`gateway.provider`、`gateway.client`、`gateway.outcome`、`gateway.attempts` |
+| `gateway.auth` | 查虚拟 key（Caffeine → Redis → MySQL） | `found` |
+| `gateway.quota.admit` | 限流和预扣，下面挂着 Redis 脚本调用 | `decision` |
+| `gateway.upstream.attempt` | 每个上游一次尝试；切换时有几次就有几段 | `provider`、`upstream_model`、`attempt`、`http.status`、`result` |
+| `gateway.upstream.first_event` | 流式请求等上游第一个有效事件 | `result`：`output` / `timed_out` / `ended_before_output` |
+| `gateway.relay` | 把上游的输出转给客户端 | `provider`、`stream`、`outcome` |
+| `gateway.settle` | 结算、写用量日志 | |
+
+- **接在调用方下面**：请求带了 W3C `traceparent`，网关的 span 就挂在调用方的 span 下面。旅行助手的一轮对话、它的每次模型调用、网关里的每次上游尝试、工具和求解器，都在同一棵树里。
+- **传给上游**：每次尝试都把 `traceparent` 发给上游，父 span 是这次尝试；上游如果也做追踪，可以接上。
+- **日志里有 trace ID**：日志行里的 `[traceId-spanId]` 就是它，从日志能直接跳到 trace。
+- **查找**：Grafana → Explore → Tempo，TraceQL 里直接贴 trace ID；或者按请求 ID 搜：`{ span.gateway.request_id = "<X-Request-Id>" }`。
+- **采样**：默认全采（`TRACING_SAMPLING=1.0`），本地开发够用；生产流量大时应调低。
 
 ## 设计取舍
 

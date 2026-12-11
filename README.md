@@ -2,7 +2,7 @@
 
 一个面向大模型 API 的网关：对外提供 **OpenAI 兼容接口**，对内统一接入 OpenAI、Claude、DeepSeek 等厂商，负责**鉴权、限流、计费、路由、熔断与失败切换、监控**。
 
-Java 21 · Spring Boot 4 · **虚拟线程** · MySQL · Redis（Lua）· Caffeine · Resilience4j · Prometheus / Grafana · Testcontainers
+Java 21 · Spring Boot 4 · **虚拟线程** · MySQL · Redis（Lua）· Caffeine · Resilience4j · Prometheus / Grafana · OpenTelemetry / Tempo · Testcontainers
 
 ## 核心数据
 
@@ -66,7 +66,7 @@ flowchart LR
 | 计费 | 每个模型的输入 / 输出单价；预扣 + 结算；BigDecimal 计算、微美元存储；中途断开按已输出部分计费；用量记录先写本地预写日志再批量写库，数据库故障、进程被强杀都不丢，幂等不重复扣费；进程死后在途请求的预扣按截止时间自动退回 |
 | 路由 | 多上游加权分流、备用上游（权重 0）、跨协议失败切换 |
 | 容错 | 每个上游和 Redis 各一个熔断器；Redis 故障时鉴权、限流降级，恢复后按请求 ID 幂等对账 |
-| 观测 | Prometheus 指标（QPS、延迟与 TTFT 直方图、token、费用、失败切换、熔断状态）+ 自动配置的 Grafana 看板 |
+| 观测 | Prometheus 指标（QPS、延迟与 TTFT 直方图、token、费用、失败切换、熔断状态）+ 自动配置的 Grafana 看板；OpenTelemetry 调用链（鉴权、准入、每次上游尝试、等第一个事件、转发、结算各一段，接在调用方的 trace 下面，并用 `traceparent` 传给上游），存进 Tempo |
 | 管理 | 创建 / 禁用 key、改限额、充值、查用量、查看与重置熔断器 |
 
 ## 快速开始
@@ -92,16 +92,17 @@ curl -N localhost:8080/v1/chat/completions -H 'Authorization: Bearer <key>' \
 更多：
 
 - 监控：`docker compose --profile monitoring up -d`，打开 http://localhost:3000 （[说明](docs/monitoring.md)）
+- 调用链：再加 `TRACING_EXPORT=true` 启动网关，在 Grafana 的 Explore → Tempo 里按 trace ID 查（[说明](docs/monitoring.md#调用链)）
 - 失败切换演示：`java -Dfail-rate=0.5 mock/MockLlm.java` 加上 `java -Dport=9001 mock/MockLlm.java`，调用 `mock-gpt-ha`
 - 压测：`bench/run-benchmark.sh virtual && bench/run-benchmark.sh platform`（[报告](docs/benchmark.md)）
 
 ## 测试
 
 ```bash
-./mvnw test    # 91 个测试，Testcontainers 自动起真实的 MySQL 和 Redis
+./mvnw test    # 102 个测试，Testcontainers 自动起真实的 MySQL 和 Redis
 ```
 
-端到端测试真的启动网关，对接一个可编程的假上游，覆盖：流式转发顺序、客户端断开时取消上游、截断的流不补 `[DONE]`、OpenAI ⇄ Claude 转换、限流滑动窗口（精确控制时间）、预扣与退款、用量日志与余额一致、进程被强杀和数据库长时间故障时用量记录不丢、重复写入不重复扣费、失败切换与熔断、缓存击穿时数据库只查一次、Redis 故障降级与恢复后对账、孤儿预扣回收、首个事件前的流式失败切换、上游连着不出字时的两段时限（用 ping 吊着也不行）、指标标签基数。
+端到端测试真的启动网关，对接一个可编程的假上游，覆盖：流式转发顺序、客户端断开时取消上游、截断的流不补 `[DONE]`、OpenAI ⇄ Claude 转换、限流滑动窗口（精确控制时间）、预扣与退款、用量日志与余额一致、进程被强杀和数据库长时间故障时用量记录不丢、重复写入不重复扣费、失败切换与熔断、缓存击穿时数据库只查一次、Redis 故障降级与恢复后对账、孤儿预扣回收、首个事件前的流式失败切换、上游连着不出字时的两段时限（用 ping 吊着也不行）、指标标签基数、调用链接上调用方的 trace 并把 `traceparent` 带给上游（切换上游时每次尝试各一段）。
 
 **混沌测试**（[报告](docs/chaos.md)）：两台网关在压力下依次经历 Redis 断连、MySQL 挂住 150 秒、kill -9 其中一台，结束后核对"每个成功请求恰好一条账单、两本账一致、没有重复扣费"。它测出了三个丢账单或账不平的问题（最严重的一次 150 秒里丢了 10,003 条账单），修完后全部通过。修复过程中自己引入的一个吞吐回退也是它测出来的。
 

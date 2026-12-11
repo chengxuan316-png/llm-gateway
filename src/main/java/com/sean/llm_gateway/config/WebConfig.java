@@ -1,11 +1,14 @@
 package com.sean.llm_gateway.config;
 
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.listener.ChannelTopic;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
+
+import io.micrometer.observation.ObservationRegistry;
 
 import com.sean.llm_gateway.admin.AdminTokenFilter;
 import com.sean.llm_gateway.api.ErrorResponses;
@@ -23,9 +26,10 @@ import com.sean.llm_gateway.auth.ApiKeyService;
 public class WebConfig {
 
     @Bean
-    FilterRegistrationBean<ApiKeyAuthFilter> apiKeyAuthFilter(ApiKeyService apiKeyService, ErrorResponses errors) {
-        FilterRegistrationBean<ApiKeyAuthFilter> registration =
-                new FilterRegistrationBean<>(new ApiKeyAuthFilter(apiKeyService, errors));
+    FilterRegistrationBean<ApiKeyAuthFilter> apiKeyAuthFilter(ApiKeyService apiKeyService, ErrorResponses errors,
+                                                              ObjectProvider<ObservationRegistry> observations) {
+        FilterRegistrationBean<ApiKeyAuthFilter> registration = new FilterRegistrationBean<>(new ApiKeyAuthFilter(
+                apiKeyService, errors, observations.getIfAvailable(() -> ObservationRegistry.NOOP)));
         registration.addUrlPatterns("/v1/*");
         return registration;
     }

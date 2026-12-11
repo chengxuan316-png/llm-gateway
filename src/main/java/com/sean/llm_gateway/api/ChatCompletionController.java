@@ -77,7 +77,8 @@ public class ChatCompletionController {
     public ChatCompletionController(ModelRouter router, UpstreamClient upstreamClient, QuotaService quotaService,
                                     UsageLogWriter usageLogWriter, JsonMapper jsonMapper, ErrorResponses errors,
                                     UpstreamHealth upstreamHealth, GatewayMetrics metrics,
-                                    GatewayProperties properties) {
+                                    GatewayProperties properties, GatewayTracing tracing) {
+        this.tracing = tracing;
         this.router = router;
         this.upstreamClient = upstreamClient;
         this.quotaService = quotaService;
@@ -92,6 +93,7 @@ public class ChatCompletionController {
         this.streamIdleTimeout = properties.streamIdleTimeout();
     }
 
+    private final GatewayTracing tracing;
     private final java.time.Duration firstEventTimeout;
     private final java.time.Duration streamIdleTimeout;
 
@@ -111,6 +113,8 @@ public class ChatCompletionController {
         RequestStats stats = new RequestStats();
         response.setHeader("X-Request-Id", stats.requestId); // 用户报问题时带上它，就能在日志里定位到这个请求
         stats.client = clientLabel(httpRequest.getHeader("X-Gateway-Client"));
+        stats.serverSpan = tracing.current(); // 入站请求的根 span：结束时标上请求 ID、结局等，按请求 ID 就能搜到这条 trace
+        stats.serverSpan.tag("gateway.request_id", stats.requestId);
         metrics.requestStarted();
         try {
             handle(httpRequest, response, stats);
@@ -173,8 +177,18 @@ public class ChatCompletionController {
         //    只做一次，和后面切换了几个上游无关
         if (stats.key != null) {
             stats.promptEstimate = TokenEstimates.prompt(body.length);
-            QuotaService.Decision decision = quotaService.admit(stats.key, stats.route, stats.promptEstimate,
-                    TokenEstimates.completion(request, defaultCompletionTokens), stats.requestId);
+            QuotaService.Decision decision;
+            GatewayTracing.Step admitSpan = tracing.start("gateway.quota.admit");
+            try (var ignored = tracing.inScope(admitSpan)) {
+                decision = quotaService.admit(stats.key, stats.route, stats.promptEstimate,
+                        TokenEstimates.completion(request, defaultCompletionTokens), stats.requestId);
+                admitSpan.tag("decision", switch (decision) {
+                    case QuotaService.Rejected r -> "rejected_" + r.reason().name().toLowerCase();
+                    case QuotaService.Allowed a -> a.degraded() ? "allowed_degraded" : "allowed";
+                });
+            } finally {
+                admitSpan.end();
+            }
             if (decision instanceof QuotaService.Rejected rejected) {
                 writeRejection(response, rejected);
                 finish(stats.end(Outcome.RATE_LIMITED, 429));
@@ -199,10 +213,18 @@ public class ChatCompletionController {
             }
             stats.attempts++;
             long started = System.nanoTime();
+            // 每次尝试一个 span：切换上游时，同一个请求下面会有几个并列的尝试，哪个慢、哪个失败一眼可见
+            GatewayTracing.Step attemptSpan = tracing.start("gateway.upstream.attempt")
+                    .tag("provider", candidate.route().providerName())
+                    .tag("upstream_model", candidate.route().upstreamModel())
+                    .tag("attempt", String.valueOf(stats.attempts));
+            try (var attemptScope = tracing.inScope(attemptSpan)) {
             try {
-                // 同一个请求 ID 带给上游：切换前后的每次尝试在上游日志里都能对回网关这条记录
-                HttpResponse<InputStream> response0 = upstreamClient.send(
-                        candidate.request().setHeader("X-Request-Id", stats.requestId));
+                // 同一个请求 ID 带给上游：切换前后的每次尝试在上游日志里都能对回网关这条记录；
+                // traceparent 也带上，上游如果做追踪，它的 span 会接在这次尝试下面
+                HttpResponse<InputStream> response0 = upstreamClient.send(tracing.inject(
+                        candidate.request().setHeader("X-Request-Id", stats.requestId)));
+                attemptSpan.tag("http.status", String.valueOf(response0.statusCode()));
                 int status = response0.statusCode();
                 if (isRetryable(status)) {
                     // 上游自身的问题（限流、过载、5xx）：记为失败，读出错误体留着，换下一个上游
@@ -213,6 +235,7 @@ public class ChatCompletionController {
                     breaker.onError(System.nanoTime() - started, TimeUnit.NANOSECONDS,
                             new UpstreamStatusException(status));
                     last = Attempt.errorStatus(candidate.route(), status, errorBody);
+                    attemptSpan.tag("result", "retryable_status").error(new UpstreamStatusException(status));
                     log.warn("upstream '{}' returned {}, trying next", candidate.route().providerName(), status);
                     continue;
                 }
@@ -222,13 +245,22 @@ public class ChatCompletionController {
                     // 所以先读到第一个有效事件（有文字或工具调用）为止，暂存起来，读到了才算选定这个上游
                     StreamWatchdog watchdog = StreamWatchdog.forStream(response0.body(), firstEventTimeout,
                             streamIdleTimeout);
-                    PrimedStream attempt = prime(response0, candidate.route(), watchdog);
+                    PrimedStream attempt;
+                    GatewayTracing.Step firstEvent = tracing.start("gateway.upstream.first_event");
+                    try (var ignored = tracing.inScope(firstEvent)) {
+                        attempt = prime(response0, candidate.route(), watchdog);
+                        firstEvent.tag("result", attempt != null ? "output"
+                                : watchdog.fired() ? "timed_out" : "ended_before_output");
+                    } finally {
+                        firstEvent.end();
+                    }
                     if (attempt == null) {
                         watchdog.close();
                         breaker.onError(System.nanoTime() - started, TimeUnit.NANOSECONDS,
                                 new UpstreamStatusException(200));
                         String why = watchdog.fired() ? watchdog.reason() : "stream ended before its first event";
                         last = Attempt.unavailable(why);
+                        attemptSpan.tag("result", "no_first_event").event(why);
                         log.warn("upstream '{}' {}, trying next", candidate.route().providerName(), why);
                         continue;
                     }
@@ -236,16 +268,19 @@ public class ChatCompletionController {
                 }
                 // 200 或客户端错误（400/401/404）：客户端错误是请求本身的问题，换上游也没用，不算上游失败
                 breaker.onSuccess(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+                attemptSpan.tag("result", "selected");
                 upstream = response0;
                 stats.route = candidate.route();
                 break;
             } catch (HttpTimeoutException e) {
                 breaker.onError(System.nanoTime() - started, TimeUnit.NANOSECONDS, e);
                 last = Attempt.TIMEOUT;
+                attemptSpan.tag("result", "timeout").error(e);
                 log.warn("upstream '{}' timed out, trying next", candidate.route().providerName());
             } catch (IOException e) {
                 breaker.onError(System.nanoTime() - started, TimeUnit.NANOSECONDS, e);
                 last = Attempt.unavailable(describe(e));
+                attemptSpan.tag("result", "unreachable").error(e);
                 log.warn("upstream '{}' unreachable ({}), trying next", candidate.route().providerName(), describe(e));
             } catch (InterruptedException e) {
                 breaker.releasePermission();
@@ -253,6 +288,9 @@ public class ChatCompletionController {
                 writeError(response, 503, "service_unavailable", "Gateway is shutting down", null);
                 finish(stats.end(Outcome.UPSTREAM_UNAVAILABLE, 503));
                 return;
+            }
+            } finally {
+                attemptSpan.end();
             }
         }
         if (upstream == null) {
@@ -263,7 +301,9 @@ public class ChatCompletionController {
 
         // 5. 把响应体翻译后转给客户端。try-with-resources 保证上游连接一定被关闭：
         //    正常读完会关；客户端中途断开时提前关，等于主动掐断上游，不再为没人看的输出付钱
-        try (InputStream upstreamBody = upstream.body()) {
+        GatewayTracing.Step relaySpan = tracing.start("gateway.relay")
+                .tag("provider", route.providerName()).tag("stream", String.valueOf(stats.stream));
+        try (InputStream upstreamBody = upstream.body(); var relayScope = tracing.inScope(relaySpan)) {
             int status = upstream.statusCode();
             if (status != 200) {
                 // 到这里只剩客户端错误（400 参数错、401 厂商 key 无效等）：状态码透传，错误体翻译成 OpenAI 格式
@@ -275,6 +315,8 @@ public class ChatCompletionController {
             } else {
                 relayWhole(upstreamBody, route, response, stats);
             }
+        } finally {
+            relaySpan.tag("outcome", stats.outcome == null ? "unknown" : stats.outcome.name()).end();
         }
     }
 
@@ -445,6 +487,22 @@ public class ChatCompletionController {
      * 每个请求恰好调用一次（finished 标志 + 外层 finally 保证）。
      */
     private void finish(RequestStats stats) {
+        GatewayTracing.Step settleSpan = tracing.start("gateway.settle");
+        try (var ignored = tracing.inScope(settleSpan)) {
+            settleAndLog(stats);
+        } finally {
+            settleSpan.end();
+            // 根 span 上的这些标签，让 Tempo 里能按请求 ID、来源、结局搜 trace
+            stats.serverSpan
+                    .tag("gateway.model", stats.model)
+                    .tag("gateway.provider", stats.route == null ? "-" : stats.route.providerName())
+                    .tag("gateway.client", stats.client == null ? "-" : stats.client)
+                    .tag("gateway.outcome", stats.outcome == null ? "-" : stats.outcome.name())
+                    .tag("gateway.attempts", String.valueOf(stats.attempts));
+        }
+    }
+
+    private void settleAndLog(RequestStats stats) {
         stats.finished = true;
 
         // 用量：优先用上游返回的真实 usage；没有的话（客户端中途断开、上游被截断），
@@ -627,6 +685,7 @@ public class ChatCompletionController {
         final String requestId = UUID.randomUUID().toString();
         String client;
         String requestHash;
+        io.micrometer.tracing.Span serverSpan = io.micrometer.tracing.Span.NOOP;
         final long startNanos = System.nanoTime();
         long firstTokenNanos = -1;
         long endNanos;
