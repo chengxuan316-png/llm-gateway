@@ -54,7 +54,8 @@ public class AnthropicAdapter implements ProviderAdapter {
     // ---------------------------------------------------------------- 请求：OpenAI → Anthropic
 
     @Override
-    public HttpRequest.Builder buildRequest(ObjectNode req, ResolvedRoute route, boolean stream) {
+    public HttpRequest.Builder buildRequest(ObjectNode original, ResolvedRoute route, boolean stream) {
+        ObjectNode req = route.shape(original);
         rejectUnsupported(req);
 
         ObjectNode out = jsonMapper.createObjectNode();

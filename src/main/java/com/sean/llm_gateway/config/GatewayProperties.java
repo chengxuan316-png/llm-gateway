@@ -20,12 +20,17 @@ import com.sean.llm_gateway.provider.ProviderType;
  * keyCache：虚拟 key 的多级缓存参数
  * quota：限流和计费参数
  * circuitBreaker：上游熔断参数；maxAttempts：一个请求最多尝试几个上游
+ * 上游的三个时限：firstByteTimeout 等响应头；firstEventTimeout 是流式响应头到第一个有效事件
+ * （文字或工具调用）的最长时间，超了就换上游；streamIdleTimeout 是出字之后两次输出之间的最长间隔，
+ * 超了就结束这个流（非流式响应体读取中途停住也按它算）
  * adminToken：管理接口的口令，不配置就关闭管理接口
  */
 @ConfigurationProperties(prefix = "gateway")
 public record GatewayProperties(
         @DefaultValue("5s") Duration connectTimeout,
         @DefaultValue("60s") Duration firstByteTimeout,
+        @DefaultValue("60s") Duration firstEventTimeout,
+        @DefaultValue("30s") Duration streamIdleTimeout,
         Map<String, Provider> providers,
         Map<String, ModelRoute> models,
         @DefaultValue KeyCache keyCache,
@@ -59,9 +64,12 @@ public record GatewayProperties(
      * @param requestDefaults 客户端没传时，网关替它补上的请求字段。用来吸收厂商之间的差异，
      *                        比如某些 OpenAI 推理模型在 chat/completions 上带工具调用时必须 reasoning_effort=none。
      *                        客户端自己传了就以客户端为准
+     * @param dropFields      这个模型不接受、转发前要删掉的请求字段（OpenAI 格式的字段名）。
+     *                        比如新版 Claude Haiku 收到 temperature 会直接 400
      */
     public record ModelRoute(String provider, String upstreamModel, List<Target> targets,
-                             BigDecimal inputPrice, BigDecimal outputPrice, Map<String, String> requestDefaults) {
+                             BigDecimal inputPrice, BigDecimal outputPrice, Map<String, String> requestDefaults,
+                             List<String> dropFields) {
     }
 
     /**

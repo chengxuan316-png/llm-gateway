@@ -27,6 +27,7 @@ import tools.jackson.databind.json.JsonMapper;
  * 对外模型名：
  *   gpt-test    → OpenAI 协议，上游模型名 upstream-gpt，单价：输入 1 微美元/token，输出 2 微美元/token
  *   claude-test → Anthropic 协议，上游模型名 upstream-claude
+ *   claude-strict → 同上，但不接受 temperature（drop-fields），并默认 max_tokens=321（request-defaults）
  *   ha-test     → 主上游 upstream（OpenAI 协议），备用上游 backup（权重 0）
  *   cross-test  → 主上游 upstream 的 Anthropic 接口，备用是 upstream 的 OpenAI 接口（跨协议切换）
  * 熔断参数调小了：最近 4 次里失败一半就熔断，方便测试。
@@ -55,6 +56,13 @@ abstract class GatewayTestSupport {
         registry.add("gateway.quota.usage-flush-interval", () -> "100ms");
         registry.add("gateway.models.claude-test.provider", () -> "stub-anthropic");
         registry.add("gateway.models.claude-test.upstream-model", () -> "upstream-claude");
+        // 流的两个时限调短，好让"上游连着不出字"的测试几秒内跑完
+        registry.add("gateway.first-event-timeout", () -> "1s");
+        registry.add("gateway.stream-idle-timeout", () -> "1s");
+        registry.add("gateway.models.claude-strict.provider", () -> "stub-anthropic");
+        registry.add("gateway.models.claude-strict.upstream-model", () -> "upstream-claude");
+        registry.add("gateway.models.claude-strict.drop-fields[0]", () -> "temperature");
+        registry.add("gateway.models.claude-strict.request-defaults.max_tokens", () -> "321");
         registry.add("gateway.admin-token", () -> ADMIN_TOKEN);
 
         registry.add("gateway.providers.stub-backup.type", () -> "openai");

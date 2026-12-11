@@ -21,6 +21,8 @@ import com.sean.llm_gateway.config.GatewayProperties;
 @Component
 public class ModelRouter {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(ModelRouter.class);
+
     private final Map<ProviderType, ProviderAdapter> adapters = new EnumMap<>(ProviderType.class);
     private final Map<String, GatewayProperties.ModelRoute> models;
     private final Map<String, RoutePlan> plans;
@@ -28,10 +30,27 @@ public class ModelRouter {
     public ModelRouter(GatewayProperties properties, List<ProviderAdapter> adapterBeans) {
         adapterBeans.forEach(adapter -> adapters.put(adapter.type(), adapter));
         validateProviders(properties);
+        warnAboutMissingKeys(properties);
         this.models = properties.models();
         // 路由表启动时算好，之后只读：每个请求查一次 Map，不用重复拼装
         this.plans = properties.models().entrySet().stream().collect(Collectors.toUnmodifiableMap(
                 Map.Entry::getKey, e -> buildPlan(e.getKey(), e.getValue(), properties.providers())));
+    }
+
+    /**
+     * 没配 key 的真实厂商：照样能启动（本地开发不一定每家都有 key），但要在日志里说清楚缺的是什么。
+     * 否则请求会带着空 key 发出去，只能看到厂商回一句"需要 key"，看不出是哪个环境变量没设。
+     */
+    private static void warnAboutMissingKeys(GatewayProperties properties) {
+        properties.providers().forEach((name, provider) -> {
+            String url = provider.baseUrl() == null ? "" : provider.baseUrl();
+            boolean local = url.contains("localhost") || url.contains("127.0.0.1");
+            if (!local && !StringUtils.hasText(provider.apiKey())) {
+                log.warn("provider '{}' ({}) has no API key: requests to it will be rejected upstream. "
+                        + "Set its key (e.g. {}_API_KEY) in the gateway's environment", name, url,
+                        name.toUpperCase().replace('-', '_'));
+            }
+        });
     }
 
     public Optional<RoutePlan> resolve(String model) {
@@ -66,7 +85,7 @@ public class ModelRouter {
             }
             String upstreamModel = StringUtils.hasText(target.upstreamModel()) ? target.upstreamModel() : model;
             ResolvedRoute resolved = new ResolvedRoute(model, upstreamModel, target.provider(), provider,
-                    adapters.get(provider.type()), inputPrice, outputPrice, route.requestDefaults());
+                    adapters.get(provider.type()), inputPrice, outputPrice, route.requestDefaults(), route.dropFields());
             return new RoutePlan.WeightedRoute(resolved, target.weight());
         }).toList();
 

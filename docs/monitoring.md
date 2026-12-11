@@ -41,6 +41,7 @@ docker compose --profile monitoring up -d     # MySQL、Redis、Prometheus（:90
 | 告警 | 表达式 |
 |---|---|
 | 错误率 > 5% | `sum(rate(gateway_requests_total{outcome!="OK"}[5m])) / sum(rate(gateway_requests_total[5m])) > 0.05` |
+| 上游连着不出字 | `sum by (provider) (increase(gateway_requests_total{outcome="UPSTREAM_STALLED"}[5m])) > 0` |
 | TTFT P99 > 5 秒 | `histogram_quantile(0.99, sum by (le) (rate(gateway_ttft_seconds_bucket[5m]))) > 5` |
 | 有上游熔断 | `max(resilience4j_circuitbreaker_state{state="open"}) == 1` |
 | 计费数据丢失 | `increase(gateway_usage_journal_append_failures_total[5m]) > 0` |

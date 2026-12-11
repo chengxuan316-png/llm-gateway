@@ -37,7 +37,7 @@ class ApiKeyCacheTests {
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
     @SuppressWarnings("unchecked")
     private final ValueOperations<String, String> values = mock(ValueOperations.class);
-    private final GatewayProperties properties = new GatewayProperties(null, null, Map.of(), Map.of(),
+    private final GatewayProperties properties = new GatewayProperties(null, null, null, null, Map.of(), Map.of(),
             new GatewayProperties.KeyCache(java.time.Duration.ofSeconds(30), 1000,
                     java.time.Duration.ofMinutes(10), java.time.Duration.ofSeconds(60)),
             new GatewayProperties.Quota(java.time.Duration.ofSeconds(60), 1024, 100,

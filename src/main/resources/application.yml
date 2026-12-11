@@ -69,6 +69,11 @@ gateway:
   connect-timeout: 5s
   # 等上游返回响应头的超时（推理模型首 token 可能很慢，给宽一点）
   first-byte-timeout: 60s
+  # 响应头到了之后的两个时限（HttpClient 的超时只管到响应头为止，之后读响应体没有任何时限）：
+  # 流式响应到第一个有效事件（文字或工具调用）的最长时间，超了就换备用上游。ping 和只有 role 的开场 chunk 不算
+  first-event-timeout: 60s
+  # 出字之后两次输出之间的最长间隔，超了就结束这个流、按已输出的部分结算一次；非流式响应体读到一半停住也按它算
+  stream-idle-timeout: 30s
 
   # 上游厂商。type 决定用哪个适配器：openai（OpenAI 及兼容厂商）或 anthropic
   # 真实厂商的 key 只从环境变量读，绝不写进代码或提交到 git
@@ -125,6 +130,7 @@ gateway:
     claude-haiku:
       provider: anthropic
       upstream-model: claude-haiku-5-5
+      drop-fields: [temperature]   # 这一代 Haiku 收到 temperature 直接 400
     # OpenAI 的模型名更新很快，不写死：启动前设置 OPENAI_MODEL，
     # 可用的名字用 curl https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_KEY" 查
     gpt:

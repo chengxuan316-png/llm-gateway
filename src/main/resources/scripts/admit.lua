@@ -26,6 +26,8 @@
 --
 -- 返回 {结果, 已用量, 建议多少毫秒后重试}
 --   结果：0 通过；1 超 RPM；2 超 TPM；3 Redis 里还没有余额（要先从数据库加载）；4 余额不足
+--   重试时间：假设这期间这个 key 没有别的请求，最早哪一刻再发这个请求能通过；-1 表示永远不能
+--   （这一个请求本身就超过上限，比如要的 token 比 TPM 上限还多）
 
 local now = tonumber(ARGV[1])
 local window = tonumber(ARGV[2])
@@ -36,24 +38,55 @@ local cost = tonumber(ARGV[6])
 local checkBalance = ARGV[7] == '1'
 
 local elapsed = now % window
-local retryAfter = window - elapsed
+local left = window - elapsed
 -- 上一个窗口还有多少比例落在"过去一个窗口长度"之内
-local prevWeight = (window - elapsed) / window
+local prevWeight = left / window
 
-local function sliding(currentKey, previousKey)
-    local current = tonumber(redis.call('GET', currentKey) or '0')
-    local previous = tonumber(redis.call('GET', previousKey) or '0')
-    return previous * prevWeight + current
+local function counts(currentKey, previousKey)
+    return tonumber(redis.call('GET', currentKey) or '0'), tonumber(redis.call('GET', previousKey) or '0')
 end
 
-local rpmUsed = sliding(KEYS[1], KEYS[2])
-if rpmLimit >= 0 and rpmUsed + 1 > rpmLimit then
-    return {1, math.floor(rpmUsed), retryAfter}
+-- 最早多少毫秒后，需要 need 的这个请求能通过（假设期间没有别的请求）。
+-- 不能简单地等到当前窗口结束：窗口一换，当前窗口的计数整个变成"上一窗口"，几乎原样计入，照样会被拒。
+local function waitMs(current, previous, need, limit)
+    if need > limit then
+        return -1
+    end
+    if current + need <= limit then
+        -- 当前窗口里就能等到：上一窗口的权重衰减到 previous × (left − t) / window ≤ limit − current − need
+        local t = left - (limit - current - need) * window / previous
+        return math.max(0, math.ceil(t))
+    end
+    -- 当前窗口自己就满了：等它结束，它变成上一窗口、从全额开始衰减，
+    -- 到 current × (window − t') / window + need ≤ limit 为止
+    local t2 = window - (limit - need) * window / current
+    return left + math.max(0, math.ceil(t2))
 end
 
-local tpmUsed = sliding(KEYS[3], KEYS[4])
-if tpmLimit >= 0 and tpmUsed + tokens > tpmLimit then
-    return {2, math.floor(tpmUsed), retryAfter}
+local rpmCurrent, rpmPrevious = counts(KEYS[1], KEYS[2])
+local rpmUsed = rpmPrevious * prevWeight + rpmCurrent
+local rpmOver = rpmLimit >= 0 and rpmUsed + 1 > rpmLimit
+
+local tpmCurrent, tpmPrevious = counts(KEYS[3], KEYS[4])
+local tpmUsed = tpmPrevious * prevWeight + tpmCurrent
+local tpmOver = tpmLimit >= 0 and tpmUsed + tokens > tpmLimit
+
+-- 两项都要算：只算先超的那项，倒计时结束后另一项可能还没恢复，客户端会再被拒一次、拿到另一个倒计时。
+-- 没有新请求时每一项都只会越来越松，所以两个"最早能过"的时刻取较晚的那个，就是两项同时满足的最早时刻；
+-- 有一项永远过不了（-1），整体就永远过不了。报告的原因是更晚恢复的那一项
+if rpmOver or tpmOver then
+    local rpmWait = rpmOver and waitMs(rpmCurrent, rpmPrevious, 1, rpmLimit) or 0
+    local tpmWait = tpmOver and waitMs(tpmCurrent, tpmPrevious, tokens, tpmLimit) or 0
+    if tpmWait < 0 then
+        return {2, math.floor(tpmUsed), -1}
+    end
+    if rpmWait < 0 then
+        return {1, math.floor(rpmUsed), -1}
+    end
+    if tpmWait > rpmWait then
+        return {2, math.floor(tpmUsed), tpmWait}
+    end
+    return {1, math.floor(rpmUsed), rpmWait}
 end
 
 if checkBalance then

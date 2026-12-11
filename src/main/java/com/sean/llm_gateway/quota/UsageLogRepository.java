@@ -26,8 +26,8 @@ public class UsageLogRepository {
     private static final String INSERT = """
             INSERT INTO usage_logs (request_id, key_id, model, provider, stream, status, outcome,
                                     prompt_tokens, completion_tokens, usage_estimated, cost_micros,
-                                    ttft_ms, latency_ms, created_at, redis_pending, attempts)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""";
+                                    ttft_ms, latency_ms, created_at, redis_pending, attempts, client, request_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""";
 
     private static final String DEDUCT = """
             UPDATE api_keys SET balance_micros = balance_micros - ? WHERE id = ? AND balance_micros IS NOT NULL""";
@@ -84,6 +84,8 @@ public class UsageLogRepository {
                 // 不计费的 key 没有余额可对，不用等对账
                 ps.setBoolean(15, r.redisPending() && r.metered());
                 ps.setInt(16, Math.max(1, r.attempts()));
+                ps.setString(17, r.client());
+                ps.setString(18, r.requestHash());
             });
             List<Object[]> deductions = deductions(fresh);
             if (!deductions.isEmpty()) {
@@ -159,11 +161,43 @@ public class UsageLogRepository {
     public List<Map<String, Object>> recent(long keyId, int limit) {
         return jdbc.queryForList("""
                 SELECT request_id, model, provider, stream, status, outcome, prompt_tokens, completion_tokens,
-                       usage_estimated, cost_micros, ttft_ms, latency_ms, attempts, created_at
+                       usage_estimated, cost_micros, ttft_ms, latency_ms, attempts, client, created_at
                 FROM usage_logs WHERE key_id = ? ORDER BY id DESC LIMIT ?""", keyId, limit);
     }
 
     /** 某个 key 的累计用量。走 (key_id, created_at) 索引。 */
+    /** 最近几分钟里，这个 key 的请求按来源分：各发了多少、被限流多少。来源没报的记为 "(unlabelled)"。 */
+    public List<Map<String, Object>> byClient(long keyId, int minutes) {
+        return jdbc.queryForList("""
+                SELECT COALESCE(client, '(unlabelled)') AS client,
+                       COUNT(*) AS requests,
+                       SUM(outcome = 'RATE_LIMITED') AS rate_limited
+                FROM usage_logs
+                WHERE key_id = ? AND created_at >= NOW(3) - INTERVAL ? MINUTE
+                GROUP BY COALESCE(client, '(unlabelled)')
+                ORDER BY requests DESC""", keyId, minutes);
+    }
+
+    /**
+     * 完全相同的请求有多少：最近 hours 小时里每个成功的请求，如果同一个 key 在它之前 windowMinutes 分钟内
+     * 发过指纹相同的请求，就算一次重复。按来源分开：评测反复跑同一组题，重复率天然偏高，不能和真实用户混在一起。
+     */
+    public List<Map<String, Object>> repeats(long keyId, int hours, int windowMinutes) {
+        return jdbc.queryForList("""
+                SELECT COALESCE(u.client, '(unlabelled)') AS client,
+                       COUNT(*) AS requests,
+                       SUM(EXISTS (SELECT 1 FROM usage_logs p
+                                   WHERE p.key_id = u.key_id AND p.request_hash = u.request_hash
+                                     AND p.outcome = 'OK'
+                                     AND p.created_at < u.created_at
+                                     AND p.created_at >= u.created_at - INTERVAL ? MINUTE)) AS repeats
+                FROM usage_logs u
+                WHERE u.key_id = ? AND u.outcome = 'OK' AND u.request_hash IS NOT NULL
+                  AND u.created_at >= NOW(3) - INTERVAL ? HOUR
+                GROUP BY COALESCE(u.client, '(unlabelled)')
+                ORDER BY requests DESC""", windowMinutes, keyId, hours);
+    }
+
     public Map<String, Object> totals(long keyId) {
         return jdbc.queryForMap("""
                 SELECT COUNT(*) AS requests,

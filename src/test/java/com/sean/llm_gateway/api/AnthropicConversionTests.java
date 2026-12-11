@@ -43,6 +43,15 @@ class AnthropicConversionTests extends GatewayTestSupport {
     }
 
     @Test
+    void fieldsAModelRejectsAreDroppedAndDefaultsFilled() throws Exception {
+        post("{\"model\":\"claude-strict\",\"temperature\":0.2,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}");
+
+        JsonNode sent = json.readTree(upstream.lastRequestBody);
+        assertThat(sent.has("temperature")).isFalse();             // drop-fields
+        assertThat(sent.get("max_tokens").asInt()).isEqualTo(321); // request-defaults，在翻译之前生效
+    }
+
+    @Test
     void maxCompletionTokensIsHonoured() throws Exception {
         post("{\"model\":\"claude-test\",\"max_completion_tokens\":77,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}");
 

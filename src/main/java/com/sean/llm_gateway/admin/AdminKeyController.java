@@ -116,7 +116,8 @@ public class AdminKeyController {
     }
 
     @GetMapping("/{id}/usage")
-    public ResponseEntity<?> usage(@PathVariable long id, @RequestParam(defaultValue = "20") int limit) {
+    public ResponseEntity<?> usage(@PathVariable long id, @RequestParam(defaultValue = "20") int limit,
+                                   @RequestParam(defaultValue = "5") int minutes) {
         if (apiKeyService.get(id).isEmpty()) {
             return notFound(id);
         }
@@ -127,7 +128,31 @@ public class AdminKeyController {
                 "promptTokens", totals.get("prompt_tokens"),
                 "completionTokens", totals.get("completion_tokens"),
                 "costUsd", Pricing.microsToUsd(costMicros),
+                // 被限流时先看这里：最近几分钟的额度被哪个来源用掉了
+                "byClient", Map.of("minutes", Math.clamp(minutes, 1, 1440),
+                        "clients", usageLogs.byClient(id, Math.clamp(minutes, 1, 1440))),
                 "recent", usageLogs.recent(id, Math.clamp(limit, 1, 200))));
+    }
+
+    /**
+     * 完全相同的请求占多少，按来源分。决定要不要做响应缓存之前先看这个：
+     * 看 travel-web（真实用户）那一行，不看 travel-eval（评测反复跑同一组题，天然偏高）。
+     */
+    @GetMapping("/{id}/repeats")
+    public ResponseEntity<?> repeats(@PathVariable long id, @RequestParam(defaultValue = "24") int hours,
+                                     @RequestParam(defaultValue = "10") int windowMinutes) {
+        if (apiKeyService.get(id).isEmpty()) {
+            return notFound(id);
+        }
+        List<Map<String, Object>> rows = usageLogs.repeats(id, Math.clamp(hours, 1, 24 * 30),
+                Math.clamp(windowMinutes, 1, 24 * 60));
+        List<Map<String, Object>> clients = rows.stream().map(row -> {
+            long requests = ((Number) row.get("requests")).longValue();
+            long repeats = row.get("repeats") == null ? 0 : ((Number) row.get("repeats")).longValue();
+            return Map.<String, Object>of("client", row.get("client"), "requests", requests, "repeats", repeats,
+                    "repeatRate", requests == 0 ? 0.0 : Math.round(1000.0 * repeats / requests) / 1000.0);
+        }).toList();
+        return ResponseEntity.ok(Map.of("hours", hours, "windowMinutes", windowMinutes, "clients", clients));
     }
 
     private static boolean isNegative(Integer value) {

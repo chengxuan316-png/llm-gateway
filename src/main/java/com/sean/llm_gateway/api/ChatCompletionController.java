@@ -88,16 +88,21 @@ public class ChatCompletionController {
         this.metrics = metrics;
         this.defaultCompletionTokens = properties.quota().defaultCompletionTokens();
         this.maxAttempts = properties.maxAttempts();
+        this.firstEventTimeout = properties.firstEventTimeout();
+        this.streamIdleTimeout = properties.streamIdleTimeout();
     }
+
+    private final java.time.Duration firstEventTimeout;
+    private final java.time.Duration streamIdleTimeout;
 
     /** 一次请求的结局，写进日志和用量表，后面接监控时会变成指标的标签。 */
     enum Outcome {
         OK, BAD_REQUEST, RATE_LIMITED, UPSTREAM_ERROR_STATUS, UPSTREAM_UNAVAILABLE, UPSTREAM_TIMEOUT,
-        UPSTREAM_BROKEN, CLIENT_ABORT, INTERNAL_ERROR;
+        UPSTREAM_BROKEN, UPSTREAM_STALLED, CLIENT_ABORT, INTERNAL_ERROR;
 
         /** 上游是否可能已经产生了输出（需要计费） */
         boolean upstreamMayHaveGenerated() {
-            return this == OK || this == CLIENT_ABORT || this == UPSTREAM_BROKEN;
+            return this == OK || this == CLIENT_ABORT || this == UPSTREAM_BROKEN || this == UPSTREAM_STALLED;
         }
     }
 
@@ -105,6 +110,7 @@ public class ChatCompletionController {
     public void chatCompletions(HttpServletRequest httpRequest, HttpServletResponse response) throws IOException {
         RequestStats stats = new RequestStats();
         response.setHeader("X-Request-Id", stats.requestId); // 用户报问题时带上它，就能在日志里定位到这个请求
+        stats.client = clientLabel(httpRequest.getHeader("X-Gateway-Client"));
         metrics.requestStarted();
         try {
             handle(httpRequest, response, stats);
@@ -134,6 +140,7 @@ public class ChatCompletionController {
         }
         stats.model = request.path("model").asString("");
         stats.stream = request.path("stream").asBoolean(false);
+        stats.requestHash = RequestFingerprint.of(request);
         if (stats.model.isEmpty()) {
             badRequest(response, stats, 400, "'model' is required", null);
             return;
@@ -213,13 +220,16 @@ public class ChatCompletionController {
                     // 流式的切换边界不是"收到 200"，而是"给客户端写出第一个有效事件"。
                     // 上游可能先回 200、在吐出第一个字之前就断开：这时客户端什么都还没收到，完全可以换下一个上游。
                     // 所以先读到第一个有效事件（有文字或工具调用）为止，暂存起来，读到了才算选定这个上游
-                    PrimedStream attempt = prime(response0, candidate.route());
+                    StreamWatchdog watchdog = StreamWatchdog.forStream(response0.body(), firstEventTimeout,
+                            streamIdleTimeout);
+                    PrimedStream attempt = prime(response0, candidate.route(), watchdog);
                     if (attempt == null) {
+                        watchdog.close();
                         breaker.onError(System.nanoTime() - started, TimeUnit.NANOSECONDS,
                                 new UpstreamStatusException(200));
-                        last = Attempt.unavailable("stream ended before its first event");
-                        log.warn("upstream '{}' stream ended before its first event, trying next",
-                                candidate.route().providerName());
+                        String why = watchdog.fired() ? watchdog.reason() : "stream ended before its first event";
+                        last = Attempt.unavailable(why);
+                        log.warn("upstream '{}' {}, trying next", candidate.route().providerName(), why);
                         continue;
                     }
                     primed = attempt;
@@ -271,9 +281,24 @@ public class ChatCompletionController {
     /** 非流式：读完整个响应体，翻译后一次性写回。响应体很小，全读进内存没问题。 */
     private void relayWhole(InputStream upstreamBody, ResolvedRoute route,
                             HttpServletResponse response, RequestStats stats) throws IOException {
+        byte[] body;
+        try (StreamWatchdog watchdog = StreamWatchdog.forBody(upstreamBody, streamIdleTimeout)) {
+            try {
+                body = readWatched(upstreamBody, watchdog);
+            } catch (IOException e) {
+                if (!watchdog.fired()) {
+                    throw e;
+                }
+                // 响应头到了、响应体读到一半停住：客户端什么都还没收到，回 504，不收钱
+                log.warn("upstream '{}' response body stalled: {}", route.providerName(), watchdog.reason());
+                writeError(response, 504, "upstream_timeout", "Upstream stopped sending its response", null);
+                finish(stats.end(Outcome.UPSTREAM_TIMEOUT, 504));
+                return;
+            }
+        }
         byte[] translated;
         try {
-            translated = route.adapter().toOpenAiResponse(upstreamBody.readAllBytes(), route);
+            translated = route.adapter().toOpenAiResponse(body, route);
         } catch (JacksonException e) {
             writeError(response, 502, "upstream_invalid_response", "Upstream returned an unparsable response", null);
             finish(stats.end(Outcome.UPSTREAM_BROKEN, 502));
@@ -286,7 +311,22 @@ public class ChatCompletionController {
 
     /** 一个已经读到第一个有效事件的上游流：读取器、翻译器，以及还没写给客户端的事件。 */
     private record PrimedStream(SseEventReader reader, StreamTranslator translator, List<String> pending,
-                                boolean complete) {
+                                boolean complete, StreamWatchdog watchdog) {
+    }
+
+    /** 读完非流式响应体，每读到一块数据都告诉看门狗"还在动"。 */
+    private static byte[] readWatched(InputStream in, StreamWatchdog watchdog) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int n;
+        while ((n = in.read(buffer)) != -1) {
+            out.write(buffer, 0, n);
+            watchdog.progress();
+        }
+        if (watchdog.fired()) {
+            throw new IOException(watchdog.reason()); // 被看门狗关掉时读到的"结尾"不是真的结尾
+        }
+        return out.toByteArray();
     }
 
     /**
@@ -295,7 +335,7 @@ public class ChatCompletionController {
      *
      * @return 读到了有效事件，或流正常结束（空回答也算正常）；流在那之前断开或被截断则返回 null，可以换上游
      */
-    private PrimedStream prime(HttpResponse<InputStream> upstream, ResolvedRoute route) {
+    private PrimedStream prime(HttpResponse<InputStream> upstream, ResolvedRoute route, StreamWatchdog watchdog) {
         SseEventReader reader = new SseEventReader(upstream.body());
         StreamTranslator translator = route.adapter().newStreamTranslator(route);
         List<String> pending = new ArrayList<>();
@@ -308,8 +348,8 @@ public class ChatCompletionController {
                 return null;
             }
             if (event == null) {
-                if (translator.isComplete()) {
-                    return new PrimedStream(reader, translator, pending, true);
+                if (translator.isComplete() && !watchdog.fired()) {
+                    return new PrimedStream(reader, translator, pending, true, watchdog);
                 }
                 closeQuietly(upstream);
                 return null;
@@ -317,7 +357,8 @@ public class ChatCompletionController {
             List<String> translated = translator.translate(event);
             pending.addAll(translated);
             if (translated.stream().anyMatch(ChatCompletionController::isOutput)) {
-                return new PrimedStream(reader, translator, pending, false);
+                watchdog.progress();
+                return new PrimedStream(reader, translator, pending, false, watchdog);
             }
         }
     }
@@ -352,7 +393,13 @@ public class ChatCompletionController {
         OutputStream out = response.getOutputStream();
         SseEventReader reader = primed.reader();
         StreamTranslator translator = primed.translator();
+        try (StreamWatchdog watchdog = primed.watchdog()) {
+            return relayEvents(primed, reader, translator, watchdog, out, stats);
+        }
+    }
 
+    private Outcome relayEvents(PrimedStream primed, SseEventReader reader, StreamTranslator translator,
+                                StreamWatchdog watchdog, OutputStream out, RequestStats stats) {
         List<String> translated = primed.pending();
         while (true) {
             if (!translated.isEmpty()) {
@@ -371,14 +418,25 @@ public class ChatCompletionController {
             try {
                 event = reader.next();
             } catch (IOException e) {
+                if (watchdog.fired()) {
+                    log.warn("upstream stream stalled: {}", watchdog.reason());
+                    return Outcome.UPSTREAM_STALLED;
+                }
                 log.warn("upstream stream broke: {}", e.getMessage());
                 return Outcome.UPSTREAM_BROKEN;
             }
             if (event == null) {
+                if (watchdog.fired()) {
+                    log.warn("upstream stream stalled: {}", watchdog.reason());
+                    return Outcome.UPSTREAM_STALLED;
+                }
                 // 上游关闭了连接。收到过结束标志才算正常结束，否则是被截断了
                 return translator.isComplete() ? Outcome.OK : Outcome.UPSTREAM_BROKEN;
             }
             translated = translator.translate(event);
+            if (translated.stream().anyMatch(ChatCompletionController::isOutput)) {
+                watchdog.progress();
+            }
         }
     }
 
@@ -413,7 +471,8 @@ public class ChatCompletionController {
                     stats.model, stats.route == null ? "-" : stats.route.providerName(), stats.stream,
                     stats.status, stats.outcome.name(), promptTokens, completionTokens, estimated, costMicros,
                     stats.ttftMillis() < 0 ? null : (int) stats.ttftMillis(), (int) stats.totalMillis(),
-                    LocalDateTime.now(), redisPending, Math.max(1, stats.attempts)));
+                    LocalDateTime.now(), redisPending, Math.max(1, stats.attempts), stats.client,
+                    stats.requestHash));
         }
         // 指标的 model 标签只用配置里的模型名：客户端乱填的名字不能进标签，否则时间序列数量会失控
         metrics.record(new GatewayMetrics.Sample(
@@ -423,9 +482,9 @@ public class ChatCompletionController {
                 Duration.ofNanos(stats.endNanos - stats.startNanos),
                 stats.firstTokenNanos < 0 ? null : Duration.ofNanos(stats.firstTokenNanos - stats.startNanos),
                 promptTokens, completionTokens, costMicros, stats.attempts > 1));
-        log.info("chat.completions id={} key={} model={} provider={} attempts={} stream={} status={} outcome={} "
-                        + "ttft_ms={} total_ms={} tokens={}+{}{} cost_micros={}",
-                stats.requestId, stats.key == null ? null : stats.key.id(), stats.model,
+        log.info("chat.completions id={} key={} client={} model={} provider={} attempts={} stream={} status={} "
+                        + "outcome={} ttft_ms={} total_ms={} tokens={}+{}{} cost_micros={}",
+                stats.requestId, stats.key == null ? null : stats.key.id(), stats.client, stats.model,
                 stats.route == null ? "-" : stats.route.providerName(), stats.attempts, stats.stream,
                 stats.status, stats.outcome, stats.ttftMillis(), stats.totalMillis(),
                 promptTokens, completionTokens, estimated ? "(est)" : "", costMicros);
@@ -439,18 +498,39 @@ public class ChatCompletionController {
             case REQUESTS, TOKENS -> {
                 boolean requests = rejected.reason() == QuotaService.Reason.REQUESTS;
                 String unit = requests ? "requests" : "tokens";
-                response.setHeader("Retry-After", String.valueOf((rejected.retryAfterMs() + 999) / 1000));
                 response.setHeader("x-ratelimit-limit-" + unit, String.valueOf(rejected.limit()));
                 response.setHeader("x-ratelimit-remaining-" + unit, "0");
+                if (rejected.retryAfterMs() < 0) {
+                    // 这一个请求本身就超过上限：等多久都不会过，不给 Retry-After，免得客户端白白重试
+                    writeError(response, 400, "invalid_request_error", "This request needs more " + unit
+                            + " than this key's per-minute limit (" + rejected.limit() + ") allows at once.",
+                            "request_exceeds_rate_limit");
+                    return;
+                }
+                // 重试时间按滑动窗口算到"再发一次就能过"为止（假设期间没有别的请求），不是当前窗口的剩余时间
+                long seconds = Math.max(1, (rejected.retryAfterMs() + 999) / 1000);
+                response.setHeader("Retry-After", String.valueOf(seconds));
+                response.setHeader("x-ratelimit-reset-" + unit, seconds + "s");
                 writeError(response, 429, unit, "Rate limit reached for " + unit + " per minute. Limit: "
-                        + rejected.limit() + ". Please retry after the time in the Retry-After header.",
-                        "rate_limit_exceeded");
+                        + rejected.limit() + ". Retry in " + seconds + "s.", "rate_limit_exceeded");
             }
             case BALANCE -> writeError(response, 429, "insufficient_quota",
                     "You exceeded your current quota. Remaining balance: $"
                             + Pricing.microsToUsd(Math.max(0, rejected.limit())).toPlainString(),
                     "insufficient_quota");
         }
+    }
+
+    /** 调用方自报的来源，只留字母数字和 . _ -，最长 32 个字符：它会进用量表和日志，不能任由客户端塞内容。 */
+    static String clientLabel(String header) {
+        if (header == null) {
+            return null;
+        }
+        String label = header.replaceAll("[^A-Za-z0-9._-]", "");
+        if (label.isEmpty()) {
+            return null;
+        }
+        return label.length() > 32 ? label.substring(0, 32) : label;
     }
 
     /** 一个候选上游，以及已经翻译好的请求。 */
@@ -545,6 +625,8 @@ public class ChatCompletionController {
     /** 单个请求从头到尾的状态：耗时、用量、限流准入信息。 */
     static final class RequestStats {
         final String requestId = UUID.randomUUID().toString();
+        String client;
+        String requestHash;
         final long startNanos = System.nanoTime();
         long firstTokenNanos = -1;
         long endNanos;

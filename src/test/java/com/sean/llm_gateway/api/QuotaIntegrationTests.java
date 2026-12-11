@@ -41,7 +41,11 @@ class QuotaIntegrationTests extends GatewayTestSupport {
         HttpResponse<String> limited = send(key, CHAT);
 
         assertThat(limited.statusCode()).isEqualTo(429);
-        assertThat(limited.headers().firstValue("Retry-After")).isPresent();
+        String retryAfter = limited.headers().firstValue("Retry-After").orElseThrow();
+        assertThat(Integer.parseInt(retryAfter)).isGreaterThan(0);
+        assertThat(limited.headers().firstValue("x-ratelimit-reset-requests")).contains(retryAfter + "s");
+        assertThat(json.readTree(limited.body()).get("error").get("message").asString())
+                .contains("Retry in " + retryAfter + "s");
         assertThat(limited.headers().firstValue("x-ratelimit-limit-requests")).contains("2");
         assertThat(json.readTree(limited.body()).get("error").get("code").asString()).isEqualTo("rate_limit_exceeded");
         assertThat(upstream.lastRequestBody).isNull(); // 被限流的请求不会打到上游
@@ -51,10 +55,13 @@ class QuotaIntegrationTests extends GatewayTestSupport {
     void tpmLimitCountsMaxTokensUpFrontAndRefundsAfterwards() throws Exception {
         String key = createKey(null, 1500, null);
 
-        // 单个请求预估就超过 1500，直接拒绝
+        // 单个请求预估就超过 1500：等多久都过不了，回 400 且不给 Retry-After，免得客户端白白重试
         HttpResponse<String> tooBig = send(key, "{\"model\":\"gpt-test\",\"max_tokens\":2000,\"messages\":[]}");
-        assertThat(tooBig.statusCode()).isEqualTo(429);
+        assertThat(tooBig.statusCode()).isEqualTo(400);
+        assertThat(tooBig.headers().firstValue("Retry-After")).isEmpty();
         assertThat(tooBig.headers().firstValue("x-ratelimit-limit-tokens")).contains("1500");
+        assertThat(json.readTree(tooBig.body()).get("error").get("code").asString())
+                .isEqualTo("request_exceeds_rate_limit");
 
         // 每个请求预占约 1000，但实际只用了 4 个，结算后退回，所以接连两个都能通过
         String chat = "{\"model\":\"gpt-test\",\"max_tokens\":1000,\"messages\":[]}";
@@ -151,7 +158,95 @@ class QuotaIntegrationTests extends GatewayTestSupport {
         assertThat(body.get("recent")).hasSize(3);
     }
 
+    @Test
+    void usageIsBrokenDownByTheClientThatSentIt() throws Exception {
+        ApiKeyService.CreatedKey created = apiKeyService.create(
+                new ApiKeyService.KeySpec("shared", null, 3, null, null));
+        String last = null;
+        for (String client : List.of("travel-web", "travel-eval", "travel-eval", "travel-eval", "travel-web")) {
+            last = client(created.key(), client).headers().firstValue("X-Request-Id").orElseThrow();
+        }
+        awaitUsageRow(last);
+
+        HttpResponse<String> usage = client.send(HttpRequest.newBuilder(
+                        URI.create("http://localhost:" + port + "/admin/keys/" + created.id() + "/usage?minutes=5"))
+                .header("X-Admin-Token", ADMIN_TOKEN).GET().build(), HttpResponse.BodyHandlers.ofString());
+
+        // RPM 3：前三个放行，后两个被拒。看得出是评测脚本把额度用掉了，网页的第二个请求因此被拒
+        java.util.Map<String, int[]> byClient = new java.util.HashMap<>();
+        for (JsonNode row : json.readTree(usage.body()).get("byClient").get("clients")) {
+            byClient.put(row.get("client").asString(),
+                    new int[] {row.get("requests").asInt(), row.get("rate_limited").asInt()});
+        }
+        assertThat(byClient.get("travel-eval")).containsExactly(3, 1);
+        assertThat(byClient.get("travel-web")).containsExactly(2, 1);
+    }
+
+    @Test
+    void repeatedRequestsAreCountedPerClient() throws Exception {
+        ApiKeyService.CreatedKey created = apiKeyService.create(
+                new ApiKeyService.KeySpec("repeats", null, null, null, null));
+        String same = "{\"model\":\"gpt-test\",\"messages\":[{\"role\":\"user\",\"content\":\"same\"}]}";
+        String sameReordered = "{\"messages\":[{\"content\":\"same\",\"role\":\"user\"}],\"model\":\"gpt-test\"}";
+        String last = null;
+        // 评测：同一题跑三次（第二次字段顺序不同，仍然算同一个请求）
+        for (String body : List.of(same, sameReordered, same)) {
+            last = labelled(created.key(), "travel-eval", body).headers().firstValue("X-Request-Id").orElseThrow();
+            Thread.sleep(5); // 保证先后顺序
+        }
+        // 网页：两个不同的请求
+        for (String text : List.of("one", "two")) {
+            last = labelled(created.key(), "travel-web", "{\"model\":\"gpt-test\",\"messages\":[{\"role\":\"user\","
+                    + "\"content\":\"" + text + "\"}]}").headers().firstValue("X-Request-Id").orElseThrow();
+        }
+        awaitUsageRow(last);
+
+        HttpResponse<String> response = client.send(HttpRequest.newBuilder(URI.create(
+                        "http://localhost:" + port + "/admin/keys/" + created.id() + "/repeats?hours=1&windowMinutes=10"))
+                .header("X-Admin-Token", ADMIN_TOKEN).GET().build(), HttpResponse.BodyHandlers.ofString());
+
+        java.util.Map<String, JsonNode> byClient = new java.util.HashMap<>();
+        json.readTree(response.body()).get("clients").forEach(row -> byClient.put(row.get("client").asString(), row));
+        assertThat(byClient.get("travel-eval").get("requests").asInt()).isEqualTo(3);
+        assertThat(byClient.get("travel-eval").get("repeats").asInt()).isEqualTo(2);
+        assertThat(byClient.get("travel-web").get("repeats").asInt()).isZero();
+    }
+
+    @Test
+    void theFingerprintIgnoresOrderAndStreaming() {
+        JsonNode a = json.readTree("{\"model\":\"m\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}");
+        JsonNode b = json.readTree("{\"messages\":[{\"content\":\"x\",\"role\":\"user\"}],\"model\":\"m\"}");
+        JsonNode c = json.readTree("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"y\"}]}");
+        assertThat(RequestFingerprint.of(a)).isEqualTo(RequestFingerprint.of(b)).hasSize(16);
+        assertThat(RequestFingerprint.of(a)).isNotEqualTo(RequestFingerprint.of(c));
+    }
+
+    @Test
+    void aClientLabelIsReducedToSafeCharacters() {
+        assertThat(ChatCompletionController.clientLabel("travel web<script>")).isEqualTo("travelwebscript");
+        assertThat(ChatCompletionController.clientLabel("  ")).isNull();
+        assertThat(ChatCompletionController.clientLabel("x".repeat(50))).hasSize(32);
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    private HttpResponse<String> labelled(String key, String label, String body) throws Exception {
+        return client.send(HttpRequest.newBuilder(chatUri())
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", "Bearer " + key)
+                        .header("X-Gateway-Client", label)
+                        .POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> client(String key, String label) throws Exception {
+        return client.send(HttpRequest.newBuilder(chatUri())
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", "Bearer " + key)
+                        .header("X-Gateway-Client", label)
+                        .POST(HttpRequest.BodyPublishers.ofString(CHAT)).build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
 
     private String createKey(Integer rpm, Integer tpm, Long balanceMicros) {
         return apiKeyService.create(new ApiKeyService.KeySpec("quota-test", null, rpm, tpm, balanceMicros)).key();

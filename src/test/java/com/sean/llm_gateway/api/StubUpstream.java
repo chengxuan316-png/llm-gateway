@@ -42,6 +42,14 @@ class StubUpstream {
     volatile boolean breakBeforeFirstEvent;
     /** 只发一个只有 role 的开场 chunk 就断开：仍然算"第一个有效事件之前" */
     volatile boolean breakAfterRoleChunk;
+    /** 回 200 和 SSE 响应头之后，沉默这么久（毫秒）再继续：模拟"连着但不出字"的上游 */
+    volatile long silenceAfterHeadersMs;
+    /** 发出第一个 token 之后沉默这么久（毫秒） */
+    volatile long silenceAfterFirstTokenMs;
+    /** Anthropic 流式：message_start 之后只发 ping（每 200 毫秒一个），持续这么久（毫秒），一个字都不出 */
+    volatile long pingOnlyForMs;
+    /** 非流式：发完响应头和半个响应体之后沉默这么久（毫秒） */
+    volatile long bodyStallMs;
     /** 非空时，Anthropic 非流式接口返回这个响应体（比如带 tool_use 块的回复） */
     volatile String anthropicBody;
     /** 非空时，Anthropic 流式接口按顺序发这些 [事件名, data] */
@@ -86,6 +94,10 @@ class StubUpstream {
         breakAfterRoleChunk = false;
         anthropicBody = null;
         anthropicEvents = null;
+        silenceAfterHeadersMs = 0;
+        silenceAfterFirstTokenMs = 0;
+        bodyStallMs = 0;
+        pingOnlyForMs = 0;
         lastPath = null;
         lastRequestBody = null;
         lastHeaders = null;
@@ -113,6 +125,13 @@ class StubUpstream {
                 anthropicStream(ex);
             } else if (stream) {
                 openAiStream(ex);
+            } else if (bodyStallMs > 0) {
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(200, 0);
+                OutputStream out = ex.getResponseBody();
+                out.write(OPENAI_BODY.substring(0, OPENAI_BODY.length() / 2).getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                Thread.sleep(bodyStallMs);
             } else {
                 writeJson(ex, 200, anthropic ? (anthropicBody != null ? anthropicBody : ANTHROPIC_BODY) : OPENAI_BODY);
             }
@@ -125,6 +144,10 @@ class StubUpstream {
 
     private void openAiStream(HttpExchange ex) throws IOException, InterruptedException {
         OutputStream out = startSse(ex);
+        if (silenceAfterHeadersMs > 0) {
+            out.flush();
+            Thread.sleep(silenceAfterHeadersMs);
+        }
         if (breakBeforeFirstEvent) {
             return; // 响应头已发出，连接随 try-with-resources 关闭，一个事件都没有
         }
@@ -135,6 +158,9 @@ class StubUpstream {
         for (int i = 0; i < streamEvents; i++) {
             pause();
             write(out, null, "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tok" + i + "\"}}]}");
+            if (i == 0 && silenceAfterFirstTokenMs > 0) {
+                Thread.sleep(silenceAfterFirstTokenMs);
+            }
         }
         write(out, null, "{\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":"
                 + streamEvents + ",\"total_tokens\":" + (3 + streamEvents) + "}}");
@@ -145,6 +171,16 @@ class StubUpstream {
 
     private void anthropicStream(HttpExchange ex) throws IOException, InterruptedException {
         OutputStream out = startSse(ex);
+        if (pingOnlyForMs > 0) {
+            write(out, "message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_p\","
+                    + "\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}");
+            long until = System.currentTimeMillis() + pingOnlyForMs;
+            while (System.currentTimeMillis() < until) {
+                Thread.sleep(200);
+                write(out, "ping", "{\"type\":\"ping\"}"); // 网关断开后这里会抛 IOException
+            }
+            return;
+        }
         if (anthropicEvents != null) {
             for (String[] event : anthropicEvents) {
                 write(out, event[0], event[1]);

@@ -46,7 +46,7 @@ public class OpenAiAdapter implements ProviderAdapter {
 
     /** 发给上游的请求体。单独拿出来方便测试。 */
     ObjectNode upstreamBody(ObjectNode openAiRequest, ResolvedRoute route, boolean stream) {
-        ObjectNode request = openAiRequest.deepCopy();
+        ObjectNode request = route.shape(openAiRequest);
         request.put("model", route.upstreamModel());
         if (stream) {
             // OpenAI 的流式响应默认不带 usage，必须显式要求，否则网关没法按 token 计费；
@@ -55,11 +55,6 @@ public class OpenAiAdapter implements ProviderAdapter {
             ObjectNode options = existing instanceof ObjectNode o ? o : request.putObject("stream_options");
             options.put("include_usage", true);
         }
-        route.requestDefaults().forEach((field, value) -> {
-            if (!request.has(field)) {
-                request.put(field, value);
-            }
-        });
         String limitField = route.provider().maxTokensField();
         if (StringUtils.hasText(limitField)) {
             // 同一个意思两个名字：客户端传哪个都行，改写成这个上游认的那个（OpenAI 新模型收到 max_tokens 会直接 400）
