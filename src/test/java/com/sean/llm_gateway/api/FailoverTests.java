@@ -124,9 +124,10 @@ class FailoverTests extends GatewayTestSupport {
 
     @Test
     void upstreamThatCannotHandleTheRequestIsSkipped() throws Exception {
-        // Claude 适配器还不支持工具调用：不报 400，而是直接跳过它，交给支持的 OpenAI 上游
-        HttpResponse<String> response = post(
-                "{\"model\":\"cross-test\",\"tools\":[],\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}");
+        // Claude 适配器还不支持图片输入：不报 400，而是直接跳过它，交给支持的 OpenAI 上游
+        HttpResponse<String> response = post("""
+                {"model":"cross-test","messages":[{"role":"user","content":[
+                  {"type":"image_url","image_url":{"url":"http://x/y.png"}}]}]}""");
 
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(upstream.requestCount).hasValue(1); // 只调了一次，Anthropic 接口根本没被调用

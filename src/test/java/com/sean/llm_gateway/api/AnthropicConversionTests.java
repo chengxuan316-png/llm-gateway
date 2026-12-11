@@ -113,18 +113,146 @@ class AnthropicConversionTests extends GatewayTestSupport {
 
     @Test
     void unsupportedFeaturesAreRejectedBeforeCallingUpstream() throws Exception {
-        HttpResponse<String> tools = post(
-                "{\"model\":\"claude-test\",\"tools\":[],\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}");
+        HttpResponse<String> functions = post(
+                "{\"model\":\"claude-test\",\"functions\":[],\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}");
         HttpResponse<String> image = post("""
                 {"model":"claude-test","messages":[{"role":"user","content":[
                   {"type":"image_url","image_url":{"url":"http://x/y.png"}}]}]}""");
-        HttpResponse<String> toolRole = post(
+        HttpResponse<String> toolWithoutId = post(
                 "{\"model\":\"claude-test\",\"messages\":[{\"role\":\"tool\",\"content\":\"x\"}]}");
+        HttpResponse<String> badArguments = post("""
+                {"model":"claude-test","messages":[{"role":"user","content":"x"},
+                  {"role":"assistant","content":null,"tool_calls":[
+                    {"id":"c1","type":"function","function":{"name":"f","arguments":"not json"}}]}]}""");
 
-        assertThat(tools.statusCode()).isEqualTo(400);
+        assertThat(functions.statusCode()).isEqualTo(400);
         assertThat(image.statusCode()).isEqualTo(400);
-        assertThat(toolRole.statusCode()).isEqualTo(400);
+        assertThat(toolWithoutId.statusCode()).isEqualTo(400);
+        assertThat(badArguments.statusCode()).isEqualTo(400);
         assertThat(upstream.lastRequestBody).isNull();
+    }
+
+    @Test
+    void toolDefinitionsCallsAndResultsAreTranslatedToClaude() throws Exception {
+        post("""
+                {"model":"claude-test","tool_choice":"required","parallel_tool_calls":false,
+                 "tools":[{"type":"function","function":{"name":"move_to_day","description":"Move places",
+                   "parameters":{"type":"object","properties":{"day":{"type":"integer"}}}}},
+                   {"type":"function","function":{"name":"plan"}}],
+                 "messages":[
+                   {"role":"system","content":"You plan trips."},
+                   {"role":"user","content":"Senso-ji on day 2"},
+                   {"role":"assistant","content":null,"tool_calls":[
+                     {"id":"call_1","type":"function","function":{"name":"move_to_day","arguments":"{\\"day\\":2}"}},
+                     {"id":"call_2","type":"function","function":{"name":"plan","arguments":"{}"}}]},
+                   {"role":"tool","tool_call_id":"call_1","content":"{\\"ok\\":true}"},
+                   {"role":"tool","tool_call_id":"call_2","content":"planned"},
+                   {"role":"user","content":"thanks"}]}""");
+
+        JsonNode sent = json.readTree(upstream.lastRequestBody);
+        JsonNode tools = sent.get("tools");
+        assertThat(tools).hasSize(2);
+        assertThat(tools.get(0).get("name").asString()).isEqualTo("move_to_day");
+        assertThat(tools.get(0).get("input_schema").get("properties").has("day")).isTrue();
+        assertThat(tools.get(1).get("input_schema").get("type").asString()).isEqualTo("object"); // 没给参数也要有 schema
+        assertThat(sent.get("tool_choice").get("type").asString()).isEqualTo("any");             // required → any
+        assertThat(sent.get("tool_choice").get("disable_parallel_tool_use").asBoolean()).isTrue();
+
+        JsonNode messages = sent.get("messages");
+        assertThat(messages).hasSize(3); // user, assistant(tool_use ×2), user(两个 tool_result + 文字)
+        JsonNode uses = messages.get(1).get("content");
+        assertThat(uses.get(0).get("type").asString()).isEqualTo("tool_use");
+        assertThat(uses.get(0).get("id").asString()).isEqualTo("call_1");
+        assertThat(uses.get(0).get("input").get("day").asInt()).isEqualTo(2);                    // 字符串参数变成对象
+        assertThat(uses.get(1).get("name").asString()).isEqualTo("plan");
+        JsonNode results = messages.get(2);
+        assertThat(results.get("role").asString()).isEqualTo("user");
+        assertThat(results.get("content").get(0).get("type").asString()).isEqualTo("tool_result");
+        assertThat(results.get("content").get(0).get("tool_use_id").asString()).isEqualTo("call_1");
+        assertThat(results.get("content").get(1).get("tool_use_id").asString()).isEqualTo("call_2");
+        assertThat(results.get("content").get(2).get("text").asString()).isEqualTo("thanks");
+    }
+
+    @Test
+    void claudeToolUseComesBackAsOpenAiToolCalls() throws Exception {
+        upstream.anthropicBody = """
+                {"id":"msg_t","type":"message","role":"assistant","model":"claude-x",
+                 "content":[{"type":"tool_use","id":"toolu_1","name":"move_to_day","input":{"poi_ids":["senso-ji"],"day":2}}],
+                 "stop_reason":"tool_use","usage":{"input_tokens":20,"output_tokens":9}}""";
+
+        HttpResponse<String> response = post("""
+                {"model":"claude-test","tools":[{"type":"function","function":{"name":"move_to_day"}}],
+                 "messages":[{"role":"user","content":"x"}]}""");
+
+        JsonNode choice = json.readTree(response.body()).get("choices").get(0);
+        assertThat(choice.get("finish_reason").asString()).isEqualTo("tool_calls");
+        JsonNode message = choice.get("message");
+        assertThat(message.get("content").isNull()).isTrue();
+        JsonNode call = message.get("tool_calls").get(0);
+        assertThat(call.get("id").asString()).isEqualTo("toolu_1");
+        assertThat(call.get("type").asString()).isEqualTo("function");
+        assertThat(call.get("function").get("name").asString()).isEqualTo("move_to_day");
+        JsonNode arguments = json.readTree(call.get("function").get("arguments").asString()); // OpenAI 要的是字符串
+        assertThat(arguments.get("day").asInt()).isEqualTo(2);
+    }
+
+    @Test
+    void streamedToolUseBecomesOpenAiToolCallDeltas() throws Exception {
+        upstream.anthropicEvents = List.of(
+                new String[] {"message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\","
+                        + "\"usage\":{\"input_tokens\":20,\"output_tokens\":1}}}"},
+                new String[] {"content_block_start", "{\"type\":\"content_block_start\",\"index\":0,"
+                        + "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"},
+                new String[] {"content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,"
+                        + "\"delta\":{\"type\":\"text_delta\",\"text\":\"Moving it.\"}}"},
+                new String[] {"content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}"},
+                new String[] {"content_block_start", "{\"type\":\"content_block_start\",\"index\":1,"
+                        + "\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"move_to_day\",\"input\":{}}}"},
+                new String[] {"content_block_delta", "{\"type\":\"content_block_delta\",\"index\":1,"
+                        + "\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"day\\\": \"}}"},
+                new String[] {"content_block_delta", "{\"type\":\"content_block_delta\",\"index\":1,"
+                        + "\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"2}\"}}"},
+                new String[] {"content_block_stop", "{\"type\":\"content_block_stop\",\"index\":1}"},
+                new String[] {"message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},"
+                        + "\"usage\":{\"output_tokens\":15}}"},
+                new String[] {"message_stop", "{\"type\":\"message_stop\"}"});
+
+        HttpResponse<String> response = post("""
+                {"model":"claude-test","stream":true,"tools":[{"type":"function","function":{"name":"move_to_day"}}],
+                 "messages":[{"role":"user","content":"x"}]}""");
+
+        List<JsonNode> deltas = new ArrayList<>();
+        String finish = null;
+        for (String line : dataLines(response.body())) {
+            if (line.equals("[DONE]")) {
+                continue;
+            }
+            JsonNode choices = json.readTree(line).get("choices");
+            if (choices.isEmpty()) {
+                continue;
+            }
+            deltas.add(choices.get(0).get("delta"));
+            if (!choices.get(0).get("finish_reason").isNull()) {
+                finish = choices.get(0).get("finish_reason").asString();
+            }
+        }
+        StringBuilder arguments = new StringBuilder();
+        JsonNode first = null;
+        for (JsonNode delta : deltas) {
+            if (delta.has("tool_calls")) {
+                JsonNode call = delta.get("tool_calls").get(0);
+                assertThat(call.get("index").asInt()).isZero(); // 块序号是 1，工具调用序号是 0
+                if (first == null) {
+                    first = call;
+                }
+                arguments.append(call.get("function").path("arguments").asString(""));
+            }
+        }
+        assertThat(first.get("id").asString()).isEqualTo("toolu_9");
+        assertThat(first.get("function").get("name").asString()).isEqualTo("move_to_day");
+        assertThat(json.readTree(arguments.toString()).get("day").asInt()).isEqualTo(2);
+        assertThat(finish).isEqualTo("tool_calls");
+        assertThat(response.body()).contains("Moving it.").endsWith("data: [DONE]\n\n");
     }
 
     private static List<String> dataLines(String sseBody) {

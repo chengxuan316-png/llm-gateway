@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -41,6 +42,10 @@ class StubUpstream {
     volatile boolean breakBeforeFirstEvent;
     /** 只发一个只有 role 的开场 chunk 就断开：仍然算"第一个有效事件之前" */
     volatile boolean breakAfterRoleChunk;
+    /** 非空时，Anthropic 非流式接口返回这个响应体（比如带 tool_use 块的回复） */
+    volatile String anthropicBody;
+    /** 非空时，Anthropic 流式接口按顺序发这些 [事件名, data] */
+    volatile List<String[]> anthropicEvents;
     volatile String lastPath;
     volatile String lastRequestBody;
     volatile Headers lastHeaders;
@@ -79,6 +84,8 @@ class StubUpstream {
         truncateStream = false;
         breakBeforeFirstEvent = false;
         breakAfterRoleChunk = false;
+        anthropicBody = null;
+        anthropicEvents = null;
         lastPath = null;
         lastRequestBody = null;
         lastHeaders = null;
@@ -107,7 +114,7 @@ class StubUpstream {
             } else if (stream) {
                 openAiStream(ex);
             } else {
-                writeJson(ex, 200, anthropic ? ANTHROPIC_BODY : OPENAI_BODY);
+                writeJson(ex, 200, anthropic ? (anthropicBody != null ? anthropicBody : ANTHROPIC_BODY) : OPENAI_BODY);
             }
         } catch (IOException e) {
             sawClientDisconnect.set(true);
@@ -138,6 +145,12 @@ class StubUpstream {
 
     private void anthropicStream(HttpExchange ex) throws IOException, InterruptedException {
         OutputStream out = startSse(ex);
+        if (anthropicEvents != null) {
+            for (String[] event : anthropicEvents) {
+                write(out, event[0], event[1]);
+            }
+            return;
+        }
         write(out, "message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"type\":\"message\","
                 + "\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}");
         write(out, "content_block_start",
