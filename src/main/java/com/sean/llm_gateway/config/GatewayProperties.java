@@ -67,9 +67,15 @@ public record GatewayProperties(
      * @param dropFields      这个模型不接受、转发前要删掉的请求字段（OpenAI 格式的字段名）。
      *                        比如新版 Claude Haiku 收到 temperature 会直接 400
      */
+    /**
+     * @param tokenizer           上游没返回 usage 时用哪个分词器估算（o200k_base、cl100k_base），默认 o200k_base
+     * @param tokenCalibration    估算值乘以这个系数：分词器和这个模型真正的分词器不一样时，用评测数据校准（默认 1）
+     * @param tokenCalibrationCjk 中日韩文字部分单独的系数（这部分各家分词器差别最大），默认同 tokenCalibration
+     */
     public record ModelRoute(String provider, String upstreamModel, List<Target> targets,
                              BigDecimal inputPrice, BigDecimal outputPrice, Map<String, String> requestDefaults,
-                             List<String> dropFields) {
+                             List<String> dropFields, String tokenizer, Double tokenCalibration,
+                             Double tokenCalibrationCjk) {
     }
 
     /**
@@ -131,6 +137,10 @@ public record GatewayProperties(
             @DefaultValue("10ms") Duration usageJournalFsyncInterval,
             @DefaultValue("data/usage-spill") String usageLegacySpillDir,
             @DefaultValue("5s") Duration reconcileInterval,
-            @DefaultValue("15m") Duration reservationTimeout) {
+            @DefaultValue("15m") Duration reservationTimeout,
+            @DefaultValue("true") boolean usageSyncBeforeSettle,
+            @DefaultValue("5s") Duration usageSettleGrace,
+            @DefaultValue("5s") Duration billingProbeInterval,
+            @DefaultValue("0") double estimateShadowRate) {
     }
 }

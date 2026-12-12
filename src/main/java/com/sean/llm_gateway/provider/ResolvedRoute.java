@@ -15,6 +15,7 @@ import tools.jackson.databind.node.ObjectNode;
  * @param outputPrice 美元 / 每百万输出 token，免费为 0
  * @param requestDefaults 客户端没传时，网关替它补上的请求字段（见 GatewayProperties.ModelRoute）
  * @param dropFields      这个模型不接受、转发前删掉的请求字段
+ * @param tokenCalibration 上游没返回 usage 时怎么估算 token
  */
 public record ResolvedRoute(
         String alias,
@@ -25,11 +26,20 @@ public record ResolvedRoute(
         BigDecimal inputPrice,
         BigDecimal outputPrice,
         Map<String, String> requestDefaults,
-        List<String> dropFields) {
+        List<String> dropFields,
+        TokenCalibration tokenCalibration) {
 
     public ResolvedRoute {
         requestDefaults = requestDefaults == null ? Map.of() : Map.copyOf(requestDefaults);
         dropFields = dropFields == null ? List.of() : List.copyOf(dropFields);
+        tokenCalibration = tokenCalibration == null ? TokenCalibration.DEFAULT : tokenCalibration;
+    }
+
+    public ResolvedRoute(String alias, String upstreamModel, String providerName, GatewayProperties.Provider provider,
+                         ProviderAdapter adapter, BigDecimal inputPrice, BigDecimal outputPrice,
+                         Map<String, String> requestDefaults, List<String> dropFields) {
+        this(alias, upstreamModel, providerName, provider, adapter, inputPrice, outputPrice, requestDefaults,
+                dropFields, null);
     }
 
     public ResolvedRoute(String alias, String upstreamModel, String providerName, GatewayProperties.Provider provider,

@@ -12,6 +12,12 @@ import java.time.LocalDateTime;
  * @param attempts       试了几个上游
  * @param client         调用方自报的来源（请求头 X-Gateway-Client），没报为 null。日志里的旧记录读出来也是 null
  * @param requestHash    请求内容的指纹，用来统计完全相同的请求（见 RequestFingerprint）
+ * @param estimator      估算方式（分词器和校准系数，见 TokenCalibration.label）。token 数是估算的，或者做了影子估算时才有
+ * @param estPromptTokens     影子估算：上游返回了真实 usage，网关也估一遍，用来评测估算误差（抽样，平时为 null）
+ * @param estCompletionTokens 同上，输出部分
+ * @param outputChunks   流式响应里带输出的 chunk 数（旧的估算方式，留着对比）
+ * @param awaitSettle    只在本地日志里有意义：写这条记录时 Redis 结算还没做，后面会跟一行结算结果
+ *                       （见 {@link UsageSettlement}）。写库线程据此决定 redis_pending，不写进数据库
  */
 public record UsageRecord(
         String requestId,
@@ -32,7 +38,50 @@ public record UsageRecord(
         boolean redisPending,
         int attempts,
         String client,
-        String requestHash) {
+        String requestHash,
+        String estimator,
+        Integer estPromptTokens,
+        Integer estCompletionTokens,
+        Integer outputChunks,
+        boolean awaitSettle) {
+
+    /** 用量的估算信息 */
+    public record Estimates(String estimator, Integer promptTokens, Integer completionTokens, Integer outputChunks) {
+        public static final Estimates NONE = new Estimates(null, null, null, null);
+    }
+
+    public UsageRecord(String requestId, long keyId, boolean metered, String model, String provider, boolean stream,
+                       int status, String outcome, int promptTokens, int completionTokens, boolean usageEstimated,
+                       long costMicros, Integer ttftMs, int latencyMs, LocalDateTime createdAt, boolean redisPending,
+                       int attempts, String client, String requestHash, Estimates estimates) {
+        this(requestId, keyId, metered, model, provider, stream, status, outcome, promptTokens, completionTokens,
+                usageEstimated, costMicros, ttftMs, latencyMs, createdAt, redisPending, attempts, client, requestHash,
+                estimates.estimator(), estimates.promptTokens(), estimates.completionTokens(), estimates.outputChunks(),
+                false);
+    }
+
+    public UsageRecord(String requestId, long keyId, boolean metered, String model, String provider, boolean stream,
+                       int status, String outcome, int promptTokens, int completionTokens, boolean usageEstimated,
+                       long costMicros, Integer ttftMs, int latencyMs, LocalDateTime createdAt, boolean redisPending,
+                       int attempts, String client, String requestHash) {
+        this(requestId, keyId, metered, model, provider, stream, status, outcome, promptTokens, completionTokens,
+                usageEstimated, costMicros, ttftMs, latencyMs, createdAt, redisPending, attempts, client, requestHash,
+                Estimates.NONE);
+    }
+
+    /** 结算结果确定之后的样子：redis_pending 定下来，不再等结算 */
+    public UsageRecord settled(boolean redisPending) {
+        return new UsageRecord(requestId, keyId, metered, model, provider, stream, status, outcome, promptTokens,
+                completionTokens, usageEstimated, costMicros, ttftMs, latencyMs, createdAt, redisPending, attempts,
+                client, requestHash, estimator, estPromptTokens, estCompletionTokens, outputChunks, false);
+    }
+
+    /** 结算之前先记账：Redis 还没确认，redis_pending 先记成 true；awaitSettle 表示后面会有结算结果 */
+    public UsageRecord beforeSettle(boolean willSettle) {
+        return new UsageRecord(requestId, keyId, metered, model, provider, stream, status, outcome, promptTokens,
+                completionTokens, usageEstimated, costMicros, ttftMs, latencyMs, createdAt, true, attempts,
+                client, requestHash, estimator, estPromptTokens, estCompletionTokens, outputChunks, willSettle);
+    }
 
     public UsageRecord(String requestId, long keyId, boolean metered, String model, String provider, boolean stream,
                        int status, String outcome, int promptTokens, int completionTokens, boolean usageEstimated,

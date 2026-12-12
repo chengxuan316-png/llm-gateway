@@ -46,6 +46,8 @@ public class BalanceReconciler implements SmartLifecycle {
     private final com.sean.llm_gateway.resilience.RedisGuard redisGuard;
     private final Duration interval;
     private final Counter reconciled;
+    private final Counter applied;
+    private final Counter skipped;
     private final Counter releasedReservations;
     private volatile boolean running;
     private Thread worker;
@@ -58,7 +60,13 @@ public class BalanceReconciler implements SmartLifecycle {
         this.redisGuard = redisGuard;
         this.interval = properties.quota().reconcileInterval();
         this.reconciled = Counter.builder("gateway.quota.reconciled")
-                .description("Requests whose cost was carried into Redis after an outage").register(meters);
+                .description("Pending requests this instance processed").register(meters);
+        // 多个实例的对账任务会同时扫到同一批待对账的行：真正补进 Redis 的记 applied，
+        // 发现已经补过（别的实例或结算本身做过）而跳过的记 skipped。两者之和 = reconciled
+        this.applied = Counter.builder("gateway.quota.reconcile.applied")
+                .description("Pending requests whose cost this instance carried into Redis").register(meters);
+        this.skipped = Counter.builder("gateway.quota.reconcile.skipped")
+                .description("Pending requests already applied to Redis elsewhere, skipped").register(meters);
         this.releasedReservations = Counter.builder("gateway.quota.reservations.released")
                 .description("Reservations refunded because their request never settled").register(meters);
         Gauge.builder("gateway.quota.reconcile.pending", usage, UsageLogRepository::pendingCount).register(meters);
@@ -95,27 +103,26 @@ public class BalanceReconciler implements SmartLifecycle {
      * @return 这一轮真正补进 Redis 的请求数（之前补过、这次跳过的不算）
      */
     public int reconcileOnce() {
-        int applied = 0;
+        int appliedNow = 0;
         while (true) {
-            List<UsageLogRepository.Pending> batch = usage.pending(BATCH);
-            if (batch.isEmpty()) {
-                return applied;
-            }
-            List<String> done = new ArrayList<>(batch.size());
-            try {
+            int[] counts = usage.claimPending(BATCH, batch -> {
+                List<String> done = new ArrayList<>(batch.size());
+                int appliedInBatch = 0;
                 for (UsageLogRepository.Pending row : batch) {
                     if (quota.reconcile(row.keyId(), row.requestId(), row.costMicros())) {
-                        applied++;
+                        appliedInBatch++;
                     }
                     done.add(row.requestId());
                 }
-            } finally {
-                // 补了几条就先清几条：Redis 的标记保证没清掉的下次重放也不会重复扣
-                usage.clearPending(done);
-                reconciled.increment(done.size());
-            }
-            if (batch.size() < BATCH) {
-                return applied;
+                return new UsageLogRepository.ClaimResult<>(done, new int[] {batch.size(), appliedInBatch});
+            });
+            int processed = counts[0];
+            reconciled.increment(processed);
+            applied.increment(counts[1]);
+            skipped.increment(processed - counts[1]);
+            appliedNow += counts[1];
+            if (processed < BATCH) {
+                return appliedNow;
             }
         }
     }

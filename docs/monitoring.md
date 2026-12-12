@@ -24,8 +24,14 @@ docker compose --profile monitoring up -d     # MySQL、Redis、Prometheus（:90
 | `gateway_inflight_requests` | gauge | | 正在处理的请求数（流式请求持续到结束） |
 | `gateway_usage_journal_lag_bytes` | gauge | | 用量预写日志里还没写进数据库的字节数（数据库故障时上涨） |
 | `gateway_usage_journal_append_seconds` | summary | quantile | 请求线程追加用量记录的耗时 |
-| `gateway_usage_journal_append_failures_total` | counter | | 追加失败（磁盘写不进去）：真正丢失的账单 |
+| `gateway_usage_journal_append_failures_total` | counter | | 追加失败（磁盘写不进去），这些记录改为同步写数据库 |
+| `gateway_usage_database_fallbacks_total` | counter | | 因为日志坏了、直接写进数据库的记录 |
+| `gateway_usage_lost_total` / `gateway_usage_lost_micros_total` | counter | | 日志和数据库都存不进去的账单（这些请求不在 Redis 扣钱） |
+| `gateway_billing_accepting` | gauge | | 1 正常；0 表示账单存不进去，计费 key 的请求正在被拒绝 |
+| `gateway_usage_journal_not_durable_total` | counter | | fsync 超过 1 秒、没等落盘就结算的计费记录 |
 | `gateway_quota_reservations_released_total` | counter | | 超时没结算、被退回的预扣（通常意味着有网关进程被强杀） |
+| `gateway_quota_admit_degraded_total` | counter | | Redis 不可用时失败放行的请求（没经过限流和余额检查） |
+| `gateway_quota_reconcile_applied_total` / `..._skipped_total` | counter | | 对账补进 Redis 的 / 发现已经补过而跳过的 |
 | `resilience4j_circuitbreaker_state` | gauge | name, state | 每个上游和 Redis 的熔断状态 |
 
 以及 Spring Boot 自带的 JVM、Tomcat、HikariCP 连接池指标。
@@ -68,5 +74,7 @@ TRACING_EXPORT=true ./mvnw spring-boot:run    # 默认不导出：没开 Tempo �
 | 上游连着不出字 | `sum by (provider) (increase(gateway_requests_total{outcome="UPSTREAM_STALLED"}[5m])) > 0` |
 | TTFT P99 > 5 秒 | `histogram_quantile(0.99, sum by (le) (rate(gateway_ttft_seconds_bucket[5m]))) > 5` |
 | 有上游熔断 | `max(resilience4j_circuitbreaker_state{state="open"}) == 1` |
-| 计费数据丢失 | `increase(gateway_usage_journal_append_failures_total[5m]) > 0` |
+| 计费数据丢失 | `increase(gateway_usage_lost_total[5m]) > 0` |
+| 计费请求被暂停 | `min(gateway_billing_accepting) == 0` |
+| 日志写不进去（在走数据库） | `increase(gateway_usage_journal_append_failures_total[5m]) > 0` |
 | 用量写库积压 | `max(gateway_usage_journal_lag_bytes) > 10e6` |

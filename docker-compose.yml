@@ -1,4 +1,5 @@
 # 本地开发依赖：docker compose up -d 启动 MySQL 和 Redis，docker compose down 停止（加 -v 会连数据一起删）
+# 多实例实验：docker compose --profile cluster up -d nginx（见 cluster/run.py）
 # 监控：docker compose --profile monitoring up -d 额外启动 Prometheus（:9090）、Tempo（调用链，OTLP 收 :4318）和 Grafana（:3000，admin/admin）
 services:
   mysql:
@@ -25,6 +26,18 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       retries: 20
+
+  # 多实例实验（cluster/run.py）：docker compose --profile cluster up -d nginx，
+  # 把 :8088 的请求轮询分给本机 8081-8083 上的三个网关实例
+  nginx:
+    image: nginx:1.27-alpine
+    profiles: [cluster]
+    ports:
+      - "8088:8088"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # Linux 上也能从容器访问宿主机
+    volumes:
+      - ./cluster/nginx.conf:/etc/nginx/nginx.conf:ro
 
   prometheus:
     image: prom/prometheus:v3.5.0

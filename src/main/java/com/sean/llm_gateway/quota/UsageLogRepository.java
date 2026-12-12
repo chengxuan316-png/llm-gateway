@@ -26,8 +26,9 @@ public class UsageLogRepository {
     private static final String INSERT = """
             INSERT INTO usage_logs (request_id, key_id, model, provider, stream, status, outcome,
                                     prompt_tokens, completion_tokens, usage_estimated, cost_micros,
-                                    ttft_ms, latency_ms, created_at, redis_pending, attempts, client, request_hash)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""";
+                                    ttft_ms, latency_ms, created_at, redis_pending, attempts, client, request_hash,
+                                    estimator, est_prompt_tokens, est_completion_tokens, output_chunks)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""";
 
     private static final String DEDUCT = """
             UPDATE api_keys SET balance_micros = balance_micros - ? WHERE id = ? AND balance_micros IS NOT NULL""";
@@ -53,10 +54,23 @@ public class UsageLogRepository {
      * @return 这次真正新写入的条数（已经存在而被跳过的不算）
      */
     public int saveBatch(List<UsageRecord> batch) {
+        return saveBatch(batch, Set.of());
+    }
+
+    /**
+     * @param settledEarlier 之前已经按待对账写进库、后来确认 Redis 结算成功的请求：在同一个事务里清掉它们的标记
+     */
+    public int saveBatch(List<UsageRecord> batch, Set<String> settledEarlier) {
         if (batch.isEmpty()) {
+            if (!settledEarlier.isEmpty()) {
+                clearPending(settledEarlier);
+            }
             return 0;
         }
         Integer inserted = transaction.execute(status -> {
+            if (!settledEarlier.isEmpty()) {
+                clearPending(settledEarlier);
+            }
             Set<String> existing = existingRequestIds(batch);
             List<UsageRecord> fresh = batch.stream().filter(r -> !existing.contains(r.requestId())).toList();
             if (fresh.isEmpty()) {
@@ -86,6 +100,10 @@ public class UsageLogRepository {
                 ps.setInt(16, Math.max(1, r.attempts()));
                 ps.setString(17, r.client());
                 ps.setString(18, r.requestHash());
+                ps.setString(19, r.estimator());
+                setNullableInt(ps, 20, r.estPromptTokens());
+                setNullableInt(ps, 21, r.estCompletionTokens());
+                setNullableInt(ps, 22, r.outputChunks());
             });
             List<Object[]> deductions = deductions(fresh);
             if (!deductions.isEmpty()) {
@@ -94,6 +112,15 @@ public class UsageLogRepository {
             return fresh.size();
         });
         return inserted == null ? 0 : inserted;
+    }
+
+    private static void setNullableInt(java.sql.PreparedStatement ps, int index, Integer value)
+            throws java.sql.SQLException {
+        if (value == null) {
+            ps.setNull(index, Types.INTEGER);
+        } else {
+            ps.setInt(index, value);
+        }
     }
 
     /** 一条 IN 查询找出这一批里已经写过的 request_id，走唯一索引。 */
@@ -127,6 +154,38 @@ public class UsageLogRepository {
                 SELECT id, request_id, key_id, cost_micros FROM usage_logs
                 WHERE redis_pending = TRUE ORDER BY id LIMIT ?""",
                 (rs, i) -> new Pending(rs.getLong(1), rs.getString(2), rs.getLong(3), rs.getLong(4)), limit);
+    }
+
+    /** 数据库现在能不能连上：暂停计费请求之后用它探测要不要恢复。 */
+    public boolean reachable() {
+        try {
+            jdbc.queryForObject("SELECT 1", Integer.class);
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * 认领一批待对账的行并处理：SELECT ... FOR UPDATE SKIP LOCKED，别的实例正在处理（锁着）的行直接跳过。
+     * 多实例实验里，不认领时三个实例的对账任务扫的是同一批行，一半的工作是重复的（靠 Redis 标记才没有重复扣钱）。
+     * work 返回处理完的请求 ID，在同一个事务里清掉标记、释放行锁。work 抛异常时整批回滚，标记留着下一轮再来
+     * （对账脚本按请求 ID 幂等，已经补过的再跑一次只是跳过）。
+     */
+    public <T> T claimPending(int limit, java.util.function.Function<List<Pending>, ClaimResult<T>> work) {
+        return transaction.execute(status -> {
+            List<Pending> batch = jdbc.query("""
+                    SELECT id, request_id, key_id, cost_micros FROM usage_logs
+                    WHERE redis_pending = TRUE ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED""",
+                    (rs, i) -> new Pending(rs.getLong(1), rs.getString(2), rs.getLong(3), rs.getLong(4)), limit);
+            ClaimResult<T> result = work.apply(batch);
+            clearPending(result.done());
+            return result.value();
+        });
+    }
+
+    /** @param done 处理完、可以清掉标记的请求 ID */
+    public record ClaimResult<T>(List<String> done, T value) {
     }
 
     public int pendingCount() {
@@ -196,6 +255,30 @@ public class UsageLogRepository {
                   AND u.created_at >= NOW(3) - INTERVAL ? HOUR
                 GROUP BY COALESCE(u.client, '(unlabelled)')
                 ORDER BY requests DESC""", windowMinutes, keyId, hours);
+    }
+
+    /**
+     * 估算误差：上游返回了真实 usage、又做了影子估算的请求，按模型、来源、估算方式分组，
+     * 对比分词器估算和旧的按 chunk 数估算，各自的平均相对误差（MAPE）和总量比。
+     */
+    public List<Map<String, Object>> estimateAccuracy(long keyId, int hours) {
+        return jdbc.queryForList("""
+                SELECT model, COALESCE(client, '(unlabelled)') AS client, estimator,
+                       COUNT(*) AS requests,
+                       SUM(completion_tokens) AS completion_tokens,
+                       SUM(est_completion_tokens) AS est_completion_tokens,
+                       SUM(output_chunks) AS output_chunks,
+                       AVG(ABS(est_completion_tokens - completion_tokens) / completion_tokens) AS completion_mape,
+                       AVG(ABS(output_chunks - completion_tokens) / completion_tokens) AS chunk_mape,
+                       SUM(prompt_tokens) AS prompt_tokens,
+                       SUM(est_prompt_tokens) AS est_prompt_tokens,
+                       AVG(ABS(est_prompt_tokens - prompt_tokens) / prompt_tokens) AS prompt_mape
+                FROM usage_logs
+                WHERE key_id = ? AND NOT usage_estimated AND est_completion_tokens IS NOT NULL
+                  AND completion_tokens > 0 AND prompt_tokens > 0
+                  AND created_at >= NOW(3) - INTERVAL ? HOUR
+                GROUP BY model, COALESCE(client, '(unlabelled)'), estimator
+                ORDER BY model, client""", keyId, hours);
     }
 
     public Map<String, Object> totals(long keyId) {

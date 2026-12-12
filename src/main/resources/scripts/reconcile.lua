@@ -11,17 +11,34 @@
 --
 -- 不会用数据库余额覆盖 Redis：那会抹掉还在进行中的请求的预扣。
 --
--- KEYS[1] 余额   KEYS[2] 预扣记录   KEYS[3] 已对账标记   KEYS[4] 在途预扣登记表
+-- KEYS[1] 余额   KEYS[2] 预扣记录   KEYS[3] 已对账标记   KEYS[4] 在途预扣登记表   KEYS[5] 余额版本
 -- ARGV[1] 实际费用   ARGV[2] 标记保留多久（毫秒）   ARGV[3] 请求 ID
+
+-- 预扣记录的值是"金额:余额版本"。余额每次从数据库重新加载，版本加一（load_balance.lua）。
+-- 版本对不上的预扣，扣在已经被丢弃的旧余额上：新余额是从数据库加载的，里面从没扣过它，
+-- 所以既不能把它退回新余额，结算时也要按"没有预扣"处理。没有版本号的旧格式按当前版本算（升级前留下的）
+local function reservedOnCurrentBalance(value, versionKey)
+    if not value then
+        return nil
+    end
+    local amount, version = string.match(value, '^(-?%d+):(%d+)$')
+    if not amount then
+        return tonumber(value)
+    end
+    if version ~= (redis.call('GET', versionKey) or '0') then
+        return nil
+    end
+    return tonumber(amount)
+end
 
 if redis.call('EXISTS', KEYS[3]) == 1 then
     return 0
 end
 local actual = tonumber(ARGV[1])
-local reserved = redis.call('GET', KEYS[2])
+local reserved = reservedOnCurrentBalance(redis.call('GET', KEYS[2]), KEYS[5])
 if redis.call('EXISTS', KEYS[1]) == 1 then
     if reserved then
-        redis.call('INCRBY', KEYS[1], tonumber(reserved) - actual)
+        redis.call('INCRBY', KEYS[1], reserved - actual)
     elseif actual ~= 0 then
         redis.call('DECRBY', KEYS[1], actual)
     end

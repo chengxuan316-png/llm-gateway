@@ -17,6 +17,7 @@
 -- ARGV[8] 预扣记录保留多久（毫秒）
 -- KEYS[7] 这个 key 的在途预扣登记表（有序集合：请求 ID -> 截止时间）
 -- ARGV[9] 预扣的截止时间（毫秒，超过就当作请求已经死掉）   ARGV[10] 请求 ID
+-- KEYS[8] 余额版本：预扣记成"金额:版本"，余额被重新加载后，结算就知道这笔预扣不在新余额里
 --
 -- 预扣记录：扣余额的同时，记下"这个请求预扣了多少"。结算和对账都看它：
 -- 有它，说明 Redis 的余额里已经扣过这个请求的预估费用，结算时退补差额；
@@ -98,7 +99,7 @@ if checkBalance then
         return {4, tonumber(balance), 0}
     end
     redis.call('DECRBY', KEYS[5], cost)
-    redis.call('SET', KEYS[6], cost, 'PX', tonumber(ARGV[8]))
+    redis.call('SET', KEYS[6], cost .. ':' .. (redis.call('GET', KEYS[8]) or '0'), 'PX', tonumber(ARGV[8]))
     redis.call('ZADD', KEYS[7], tonumber(ARGV[9]), ARGV[10])
 end
 

@@ -208,11 +208,12 @@ class UsageLogWriterTests {
         }
 
         @Override
-        public int saveBatch(List<UsageRecord> batch) {
+        public int saveBatch(List<UsageRecord> batch, java.util.Set<String> settledEarlier) {
             calls.incrementAndGet();
             if (down) {
                 throw new DataAccessResourceFailureException("database is down");
             }
+            clearPending(settledEarlier);
             int fresh = 0;
             for (UsageRecord r : batch) {
                 if (saved.putIfAbsent(r.requestId(), r) == null) {
@@ -221,6 +222,21 @@ class UsageLogWriterTests {
                 }
             }
             return fresh;
+        }
+
+        @Override
+        public void clearPending(java.util.Collection<String> requestIds) {
+            if (down) {
+                throw new DataAccessResourceFailureException("database is down");
+            }
+            for (String id : requestIds) {
+                saved.computeIfPresent(id, (k, r) -> r.settled(false));
+            }
+        }
+
+        @Override
+        public boolean reachable() {
+            return !down;
         }
     }
 }

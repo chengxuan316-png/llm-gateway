@@ -11,6 +11,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
 import com.sean.llm_gateway.config.GatewayProperties;
+import com.sean.llm_gateway.quota.TokenEstimates;
 
 /**
  * 按客户端请求里的 model 字段，找出所有能服务它的上游（RoutePlan）。
@@ -74,6 +75,9 @@ public class ModelRouter {
         BigDecimal inputPrice = nonNegative(model, route.inputPrice());
         BigDecimal outputPrice = nonNegative(model, route.outputPrice());
 
+        TokenCalibration calibration = TokenCalibration.of(route.tokenizer(), route.tokenCalibration(),
+                route.tokenCalibrationCjk());
+        TokenEstimates.requireTokenizer(model, calibration.tokenizer()); // 配错了启动就失败，不要等到估算时
         List<RoutePlan.WeightedRoute> weighted = targets.stream().map(target -> {
             GatewayProperties.Provider provider = providers.get(target.provider());
             if (provider == null) {
@@ -85,7 +89,8 @@ public class ModelRouter {
             }
             String upstreamModel = StringUtils.hasText(target.upstreamModel()) ? target.upstreamModel() : model;
             ResolvedRoute resolved = new ResolvedRoute(model, upstreamModel, target.provider(), provider,
-                    adapters.get(provider.type()), inputPrice, outputPrice, route.requestDefaults(), route.dropFields());
+                    adapters.get(provider.type()), inputPrice, outputPrice, route.requestDefaults(), route.dropFields(),
+                    calibration);
             return new RoutePlan.WeightedRoute(resolved, target.weight());
         }).toList();
 

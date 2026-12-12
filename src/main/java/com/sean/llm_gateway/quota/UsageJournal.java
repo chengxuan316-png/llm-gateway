@@ -11,6 +11,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Stream;
 
@@ -30,6 +32,12 @@ import java.util.stream.Stream;
  * 文件组织：目录里按序号命名的段文件 seg-00000000000000000001.jsonl，一行一条 JSON 记录。
  * 写满 segmentBytes 就换下一个段。启动时总是新开一个段，不往上次可能写到一半（进程被强杀）的段后面追加。
  * 目录用文件锁独占：两个网关实例误配到同一个目录会直接启动失败，而不是互相覆盖。
+ *
+ * 组提交（{@link #awaitDurable}）：需要"确认落盘再往下走"的调用方（结算前的计费记录）把自己追加到的位置交给
+ * fsync 线程，fsync 线程马上刷一次，把这期间所有人追加的内容一起刷掉、一起唤醒。并发再高也只是每轮一次 fsync。
+ *
+ * fsync 失败后整个日志标记为损坏，之后的追加直接失败（调用方改走数据库），直到 {@link #probe} 刷盘成功：
+ * Linux 上 fsync 报错后，没刷下去的页可能已经被内核丢掉，再往同一个文件里写、假装没事是不安全的。
  */
 public class UsageJournal implements AutoCloseable {
 
@@ -45,6 +53,21 @@ public class UsageJournal implements AutoCloseable {
     private volatile Segment active;
     private volatile boolean closed;
     private Thread syncer;
+
+    /** 一共追加了多少字节（跨段累计，单调递增），和其中已经确认刷到磁盘的字节数。组提交按它们判断 */
+    private volatile long appended;
+    private volatile long durable;
+    private final ReentrantLock syncLock = new ReentrantLock();
+    private final ReentrantLock fsyncLock = new ReentrantLock();
+    private final Condition syncRequested = syncLock.newCondition();
+    private final Condition synced = syncLock.newCondition();
+    private boolean syncPending;
+    /** 最近一次 fsync 的错误；不为 null 时日志视为损坏，追加直接失败 */
+    private volatile IOException broken;
+
+    /** 故障注入（测试用）：让下一次追加或 fsync 失败，模拟磁盘满、磁盘坏 */
+    volatile boolean failAppends;
+    volatile boolean failFsyncs;
 
     /** 正在写的段：序号、文件、已经完整写入的字节数（消费者只读到这里，不会读到半条）。 */
     static final class Segment {
@@ -90,14 +113,21 @@ public class UsageJournal implements AutoCloseable {
     /**
      * 追加一条记录。返回时它已经在内核页缓存里：进程被强杀也不会丢。
      *
-     * @throws UncheckedIOException 磁盘写不进去（满了、坏了）。调用方必须告警：这条账单只剩日志里的一行
+     * @return 追加之后的累计位置，交给 {@link #awaitDurable} 等它落盘
+     * @throws UncheckedIOException 磁盘写不进去（满了、坏了），或者之前 fsync 失败过、还没恢复
      */
-    public void append(byte[] line) {
+    public long append(byte[] line) {
         ByteBuffer buffer = ByteBuffer.allocate(line.length + 1).put(line).put((byte) '\n').flip();
         lock.lock();
         try {
             if (closed) {
                 throw new IllegalStateException("usage journal is closed");
+            }
+            if (broken != null) {
+                throw new UncheckedIOException("usage journal is unusable after a failed fsync", broken);
+            }
+            if (failAppends) {
+                throw new UncheckedIOException(new IOException("injected: no space left on device"));
             }
             Segment segment = active;
             if (segment.committed > 0 && segment.committed + buffer.remaining() > segmentBytes) {
@@ -108,6 +138,8 @@ public class UsageJournal implements AutoCloseable {
             }
             segment.committed += line.length + 1;
             segment.dirty = true;
+            appended += line.length + 1;
+            return appended;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         } finally {
@@ -119,6 +151,7 @@ public class UsageJournal implements AutoCloseable {
     private Segment roll(Segment old) throws IOException {
         old.channel.force(false);
         old.channel.close();
+        markDurable(appended); // 换段前写进旧段的都刷下去了
         Segment next = open(old.seq + 1);
         active = next;
         return next;
@@ -130,32 +163,155 @@ public class UsageJournal implements AutoCloseable {
         return new Segment(seq, channel);
     }
 
+    /** 每 interval 刷一次；有人在 awaitDurable 里等，就不等 interval、马上刷。 */
     private void syncLoop(Duration interval) {
         while (!closed) {
+            syncLock.lock();
             try {
-                Thread.sleep(interval);
-                fsync();
+                long wait = interval.toNanos();
+                while (!syncPending && !closed && wait > 0) {
+                    wait = syncRequested.awaitNanos(wait);
+                }
+                syncPending = false;
             } catch (InterruptedException e) {
                 return;
+            } finally {
+                syncLock.unlock();
+            }
+            try {
+                fsync();
+            } catch (RuntimeException e) {
+                // 不能让 fsync 线程因为一次失败就退出：之前就是这样，失败一次之后再也没人刷盘
+                // （fsync() 已经把日志标成损坏，并唤醒了等待者）
             }
         }
     }
 
     /** 把正在写的段刷到磁盘。和追加不互斥：force 期间请求线程照样能写，延迟不受影响。 */
     void fsync() {
-        Segment segment = active;
-        if (!segment.dirty) {
-            return;
-        }
-        segment.dirty = false;
+        fsyncLock.lock(); // 同一时刻只有一个 fsync：否则一个清掉 dirty 还没刷完，另一个就会把位置标成已落盘
         try {
-            segment.channel.force(false);
+            fsyncOnce();
+        } finally {
+            fsyncLock.unlock();
+        }
+    }
+
+    private void fsyncOnce() {
+        // 先读累计位置再取段：中间换了段的话，旧段在换段时已经 fsync 过了，新段这里刷，target 之前的都落盘了
+        long target = appended;
+        Segment segment = active;
+        try {
+            if (segment.dirty) {
+                segment.dirty = false;
+                if (failFsyncs) {
+                    throw new IOException("injected: fsync failed (EIO)");
+                }
+                segment.channel.force(false);
+            }
+            markDurable(target);
         } catch (ClosedChannelException e) {
-            // 刚好换段：旧段在换段时已经 fsync 过了
+            markDurable(target); // 刚好换段：旧段在换段时已经 fsync 过了
         } catch (IOException e) {
             segment.dirty = true;
+            broken = e;
+            wakeWaiters();
             throw new UncheckedIOException(e);
         }
+    }
+
+    private void markDurable(long target) {
+        syncLock.lock();
+        try {
+            if (target > durable) {
+                durable = target;
+            }
+            synced.signalAll();
+        } finally {
+            syncLock.unlock();
+        }
+    }
+
+    private void wakeWaiters() {
+        syncLock.lock();
+        try {
+            synced.signalAll();
+        } finally {
+            syncLock.unlock();
+        }
+    }
+
+    /**
+     * 等到累计位置 position 之前的内容都刷到磁盘（组提交）。
+     *
+     * @return true 已经落盘；false 超时（内容仍在页缓存里，进程崩溃不丢，只怕断电）
+     * @throws UncheckedIOException fsync 失败：这条记录不能当作已经落盘
+     */
+    public boolean awaitDurable(long position, Duration timeout) {
+        if (durable >= position) {
+            return true;
+        }
+        if (syncer == null) {
+            fsync(); // 没有后台刷盘线程：自己刷
+            return durable >= position;
+        }
+        long wait = timeout.toNanos();
+        syncLock.lock();
+        try {
+            syncPending = true;
+            syncRequested.signal();
+            while (durable < position && broken == null && wait > 0) {
+                wait = synced.awaitNanos(wait);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } finally {
+            syncLock.unlock();
+        }
+        if (durable < position && broken != null) {
+            throw new UncheckedIOException("fsync failed", broken);
+        }
+        return durable >= position;
+    }
+
+    /**
+     * 日志现在能不能用：fsync 失败过的话，再刷一次试试，成功就恢复。
+     * 恢复时换一个新段：不再往出过错的文件后面追加。
+     */
+    public boolean probe() {
+        if (broken == null) {
+            return !failAppends;
+        }
+        lock.lock();
+        try {
+            if (failFsyncs || failAppends) {
+                return false;
+            }
+            Segment old = active;
+            try {
+                old.channel.force(false);
+                old.channel.close();
+            } catch (IOException e) {
+                // 旧段刷不下去：放弃它，它里面已经读到的内容由消费者照常读
+            }
+            active = open(old.seq + 1);
+            broken = null;
+            return true;
+        } catch (IOException e) {
+            return false;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** 已经确认刷到磁盘的累计位置。测试用它模拟断电：把文件截到这里 */
+    long durablePosition() {
+        return durable;
+    }
+
+    long appendedPosition() {
+        return appended;
     }
 
     // ------------------------------------------------------------ 给消费者用的只读视图
@@ -209,6 +365,7 @@ public class UsageJournal implements AutoCloseable {
             if (syncer != null) {
                 syncer.interrupt();
             }
+            wakeWaiters();
             active.channel.force(false);
             active.channel.close();
             dirLock.release();

@@ -169,6 +169,38 @@ class QuotaServiceTests {
     }
 
     @Test
+    void aTopUpWhileRequestsAreInFlightDoesNotRefundTheirReservationsTwice() {
+        long id = apiKeyService.create(new ApiKeyService.KeySpec("topup", null, null, null, 1_000L)).id();
+        ApiKeyInfo key = new ApiKeyInfo(id, "topup", "ACTIVE", null, null, null, true);
+        long now = 3_100_000 * MINUTE;
+
+        // 一个请求在途：Redis 余额 1000 预扣 210，剩 790
+        var inFlight = (QuotaService.Allowed) quota.admit(key, route, 10, 100, now);
+        var released = (QuotaService.Allowed) quota.admit(key, route, 10, 100, now);
+
+        // 充值 500：数据库 1500，Redis 余额被删掉，下一个请求从数据库重新加载。
+        // 加载的 1500 里没有扣过前两个请求的预扣
+        apiKeyService.topUp(id, 500);
+        var next = (QuotaService.Allowed) quota.admit(key, route, 10, 100, now);
+
+        // 在途请求结算（实际 50），另一个请求的预扣过期被退回，新请求结算（实际 50）
+        quota.settle(inFlight, 30, 50);
+        quota.releaseExpired(now + 16 * MINUTE);
+        quota.settle(next, 30, 50);
+
+        // 正确的余额：1500 - 50 - 50 = 1400（被退回预扣的那个请求没有结算，什么都不收）
+        assertThat(balance(id)).isEqualTo(1_400L);
+        assertThat(released).isNotNull();
+    }
+
+    @Autowired
+    org.springframework.data.redis.core.StringRedisTemplate redis;
+
+    private long balance(long keyId) {
+        return Long.parseLong(redis.opsForValue().get(QuotaService.balanceKey(keyId)));
+    }
+
+    @Test
     void unlimitedKeyIsAlwaysAllowed() {
         ApiKeyInfo key = key(null, null);
         for (int i = 0; i < 50; i++) {

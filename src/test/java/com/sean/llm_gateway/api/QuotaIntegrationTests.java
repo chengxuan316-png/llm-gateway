@@ -122,6 +122,17 @@ class QuotaIntegrationTests extends GatewayTestSupport {
         assertThat(row.get("outcome")).isEqualTo("CLIENT_ABORT");
         assertThat(row.get("usage_estimated")).isEqualTo(true);       // 上游没来得及发 usage，用估算
         assertThat(((Number) row.get("completion_tokens")).intValue()).isBetween(1, 499);
+        // 按分词器数网关已经收到的输出，而不是 chunk 数：上游每个 chunk 是 "tok0"、"tok1"…
+        int chunks = ((Number) row.get("output_chunks")).intValue();
+        StringBuilder streamed = new StringBuilder();
+        for (int i = 0; i < chunks; i++) {
+            streamed.append("tok").append(i);
+        }
+        assertThat(((Number) row.get("completion_tokens")).intValue())
+                .isEqualTo(com.sean.llm_gateway.quota.TokenEstimates.text(streamed,
+                        com.sean.llm_gateway.provider.TokenCalibration.DEFAULT))
+                .isNotEqualTo(chunks);
+        assertThat(row.get("estimator")).isEqualTo("o200k_base*1.00/1.00");
         assertThat(((Number) row.get("cost_micros")).longValue()).isPositive(); // 已经输出的部分照样收费
     }
 

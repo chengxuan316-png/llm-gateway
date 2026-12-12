@@ -72,7 +72,14 @@ gateway:
     # 用量日志先追加到本地预写日志，再批量写库：数据库挂多久都只是积压，进程被 kill -9 也不丢。
     # 每个实例必须有自己的目录（有文件锁，配错了直接启动失败）
     usage-journal-dir: ${USAGE_JOURNAL_DIR:data/usage-journal}
-    usage-journal-fsync-interval: 10ms  # 断电时最多丢这么久的记录
+    usage-journal-fsync-interval: 10ms  # 后台刷盘间隔（不计费的记录断电时最多丢这么久）
+    # 计费记录：先写进日志、等 fsync 确认（组提交，并发的等待合并成一次 fsync），再去 Redis 扣钱。
+    # 这样 Redis 扣了钱就一定有落了盘的账单，断电也不丢。实测每个计费请求多约 0.1ms（docs/billing.md）
+    usage-sync-before-settle: true
+    usage-settle-grace: 5s          # 写库线程等一条记录的结算结果最多多久，过了按"待对账"写库
+    billing-probe-interval: 5s      # 账单存不进去（日志和数据库都坏了）时暂停计费请求，每隔这么久探测一次能否恢复
+    # 影子估算：有真实 usage 的请求按这个比例再估一遍 token，记下误差（eval/token_estimate.py 用它评测）。0 = 关
+    estimate-shadow-rate: 0
 
   # 一个请求最多尝试几个上游（失败切换）
   max-attempts: 3
@@ -145,6 +152,10 @@ gateway:
       output-price: 5.00
     deepseek-flash:
       provider: deepseek
+      # 上游没返回 usage 时按分词器估算 token（默认 o200k_base、系数 1）。
+      # 别家的分词器和 OpenAI 的不一样，系数用 eval/token_estimate.py 的评测结果填：
+      # token-calibration: 1.00        # 英文、代码等
+      # token-calibration-cjk: 1.00    # 中日韩文字
     claude-haiku:
       provider: anthropic
       upstream-model: claude-haiku-5-5

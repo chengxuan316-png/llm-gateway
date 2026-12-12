@@ -73,6 +73,12 @@
 		</dependency>
 
 		<!-- 熔断器：上游厂商和 Redis 连续失败时快速失败，不再等超时 -->
+		<!-- 上游没返回 usage 时，用分词器估算 token（OpenAI 的 BPE 编码，纯 Java 实现） -->
+		<dependency>
+			<groupId>com.knuddels</groupId>
+			<artifactId>jtokkit</artifactId>
+			<version>1.1.0</version>
+		</dependency>
 		<dependency>
 			<groupId>io.github.resilience4j</groupId>
 			<artifactId>resilience4j-circuitbreaker</artifactId>

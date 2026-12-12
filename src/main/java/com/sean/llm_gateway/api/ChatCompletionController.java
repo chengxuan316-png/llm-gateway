@@ -30,11 +30,13 @@ import com.sean.llm_gateway.provider.ModelRouter;
 import com.sean.llm_gateway.provider.ResolvedRoute;
 import com.sean.llm_gateway.provider.RoutePlan;
 import com.sean.llm_gateway.provider.StreamTranslator;
+import com.sean.llm_gateway.provider.TokenCalibration;
 import com.sean.llm_gateway.quota.Pricing;
 import com.sean.llm_gateway.quota.QuotaService;
 import com.sean.llm_gateway.quota.TokenEstimates;
 import com.sean.llm_gateway.quota.UsageLogWriter;
 import com.sean.llm_gateway.quota.UsageRecord;
+import com.sean.llm_gateway.quota.UsageSettlement;
 import com.sean.llm_gateway.resilience.UpstreamHealth;
 import com.sean.llm_gateway.sse.SseEvent;
 import com.sean.llm_gateway.sse.SseEventReader;
@@ -72,13 +74,16 @@ public class ChatCompletionController {
     private final UpstreamHealth upstreamHealth;
     private final GatewayMetrics metrics;
     private final int defaultCompletionTokens;
+    private final double estimateShadowRate;
     private final int maxAttempts;
 
     public ChatCompletionController(ModelRouter router, UpstreamClient upstreamClient, QuotaService quotaService,
                                     UsageLogWriter usageLogWriter, JsonMapper jsonMapper, ErrorResponses errors,
                                     UpstreamHealth upstreamHealth, GatewayMetrics metrics,
-                                    GatewayProperties properties, GatewayTracing tracing) {
+                                    GatewayProperties properties, GatewayTracing tracing,
+                                    UsageSettlement settlement) {
         this.tracing = tracing;
+        this.settlement = settlement;
         this.router = router;
         this.upstreamClient = upstreamClient;
         this.quotaService = quotaService;
@@ -88,19 +93,21 @@ public class ChatCompletionController {
         this.upstreamHealth = upstreamHealth;
         this.metrics = metrics;
         this.defaultCompletionTokens = properties.quota().defaultCompletionTokens();
+        this.estimateShadowRate = properties.quota().estimateShadowRate();
         this.maxAttempts = properties.maxAttempts();
         this.firstEventTimeout = properties.firstEventTimeout();
         this.streamIdleTimeout = properties.streamIdleTimeout();
     }
 
     private final GatewayTracing tracing;
+    private final UsageSettlement settlement;
     private final java.time.Duration firstEventTimeout;
     private final java.time.Duration streamIdleTimeout;
 
     /** 一次请求的结局，写进日志和用量表，后面接监控时会变成指标的标签。 */
     enum Outcome {
         OK, BAD_REQUEST, RATE_LIMITED, UPSTREAM_ERROR_STATUS, UPSTREAM_UNAVAILABLE, UPSTREAM_TIMEOUT,
-        UPSTREAM_BROKEN, UPSTREAM_STALLED, CLIENT_ABORT, INTERNAL_ERROR;
+        UPSTREAM_BROKEN, UPSTREAM_STALLED, CLIENT_ABORT, INTERNAL_ERROR, BILLING_UNAVAILABLE;
 
         /** 上游是否可能已经产生了输出（需要计费） */
         boolean upstreamMayHaveGenerated() {
@@ -138,6 +145,7 @@ public class ChatCompletionController {
 
         // 1. 解析请求、查路由
         ObjectNode request = parseRequest(body);
+        stats.request = request;
         if (request == null) {
             badRequest(response, stats, 400, "Request body must be a JSON object", null);
             return;
@@ -176,6 +184,14 @@ public class ChatCompletionController {
         // 3. 限流和预扣费。放在请求翻译之后：格式错误的请求不该占用额度；
         //    只做一次，和后面切换了几个上游无关
         if (stats.key != null) {
+            // 账单存不进去（本地日志和数据库都写不进）时不接计费请求：先服务、事后算不清账，比拒绝更糟
+            if (stats.key.metered() && !usageLogWriter.acceptingMetered()) {
+                writeError(response, 503, "billing_unavailable",
+                        "Usage records cannot be stored right now, so metered requests are paused. Retry shortly.",
+                        null);
+                finish(stats.end(Outcome.BILLING_UNAVAILABLE, 503));
+                return;
+            }
             stats.promptEstimate = TokenEstimates.prompt(body.length);
             QuotaService.Decision decision;
             GatewayTracing.Step admitSpan = tracing.start("gateway.quota.admit");
@@ -347,6 +363,9 @@ public class ChatCompletionController {
             return;
         }
         stats.usage = extractUsage(translated);
+        if (stats.usage == null) {
+            stats.outputChars += TokenEstimates.appendResponseOutput(stats.output, translated); // 没有 usage 时估算用
+        }
         ErrorResponses.writeJson(response, 200, translated);
         finish(stats.end(Outcome.OK, 200));
     }
@@ -505,32 +524,44 @@ public class ChatCompletionController {
     private void settleAndLog(RequestStats stats) {
         stats.finished = true;
 
-        // 用量：优先用上游返回的真实 usage；没有的话（客户端中途断开、上游被截断），
-        // 输入按请求大小估，输出按收到的内容 chunk 数估（通常一个 chunk 约等于一个 token）
+        // 用量：优先用上游返回的真实 usage；没有的话（客户端中途断开、上游被截断），用分词器估：
+        // 输入数请求里的消息和工具定义，输出数模型已经输出的文字（见 TokenEstimates）。
+        // 有真实 usage 时按 estimateShadowRate 抽样再估一遍，记下来对比误差
         int promptTokens = 0;
         int completionTokens = 0;
         boolean estimated = false;
+        UsageRecord.Estimates estimates = UsageRecord.Estimates.NONE;
+        Integer chunks = stats.stream ? stats.contentChunks : null;
         if (stats.usage != null) {
             promptTokens = stats.usage.path("prompt_tokens").asInt(0);
             completionTokens = stats.usage.path("completion_tokens").asInt(0);
+            if (stats.route != null && estimateShadowRate > 0
+                    && ThreadLocalRandom.current().nextDouble() < estimateShadowRate) {
+                TokenCalibration calibration = stats.route.tokenCalibration();
+                estimates = new UsageRecord.Estimates(calibration.label(), estimatePrompt(stats, calibration),
+                        estimateCompletion(stats, calibration), chunks);
+            } else {
+                estimates = new UsageRecord.Estimates(null, null, null, chunks);
+            }
         } else if (stats.outcome.upstreamMayHaveGenerated() && stats.route != null) {
-            promptTokens = stats.promptEstimate;
-            completionTokens = stats.contentChunks;
+            TokenCalibration calibration = stats.route.tokenCalibration();
+            promptTokens = estimatePrompt(stats, calibration);
+            completionTokens = estimateCompletion(stats, calibration);
             estimated = true;
+            estimates = new UsageRecord.Estimates(calibration.label(), null, null, chunks);
         }
         long costMicros = stats.route == null ? 0
                 : Pricing.costMicros(promptTokens, completionTokens, stats.route.inputPrice(), stats.route.outputPrice());
 
-        // Redis 没结算上（降级放行，或此刻不可用）：用量日志标成待对账，Redis 恢复后补上
-        boolean redisPending = stats.admission != null
-                && !quotaService.settle(stats.admission, promptTokens + completionTokens, costMicros);
+        // 先记账、确认落盘，再在 Redis 结算（见 UsageSettlement）。Redis 没结算上的（降级放行、此刻不可用），
+        // 记录带着 redis_pending 进数据库，Redis 恢复后由对账补上
         if (stats.key != null) {
-            usageLogWriter.submit(new UsageRecord(stats.requestId, stats.key.id(), stats.key.metered(),
+            settlement.complete(new UsageRecord(stats.requestId, stats.key.id(), stats.key.metered(),
                     stats.model, stats.route == null ? "-" : stats.route.providerName(), stats.stream,
                     stats.status, stats.outcome.name(), promptTokens, completionTokens, estimated, costMicros,
                     stats.ttftMillis() < 0 ? null : (int) stats.ttftMillis(), (int) stats.totalMillis(),
-                    LocalDateTime.now(), redisPending, Math.max(1, stats.attempts), stats.client,
-                    stats.requestHash));
+                    LocalDateTime.now(), false, Math.max(1, stats.attempts), stats.client,
+                    stats.requestHash, estimates), stats.admission, promptTokens + completionTokens, costMicros);
         }
         // 指标的 model 标签只用配置里的模型名：客户端乱填的名字不能进标签，否则时间序列数量会失控
         metrics.record(new GatewayMetrics.Sample(
@@ -546,6 +577,17 @@ public class ChatCompletionController {
                 stats.route == null ? "-" : stats.route.providerName(), stats.attempts, stats.stream,
                 stats.status, stats.outcome, stats.ttftMillis(), stats.totalMillis(),
                 promptTokens, completionTokens, estimated ? "(est)" : "", costMicros);
+    }
+
+    private static int estimatePrompt(RequestStats stats, TokenCalibration calibration) {
+        return stats.request == null ? stats.promptEstimate : TokenEstimates.promptTokens(stats.request, calibration);
+    }
+
+    /** 攒到了输出文字就用分词器数；一个字都没攒到（解析不了的格式）才退回按 chunk 数 */
+    private static int estimateCompletion(RequestStats stats, TokenCalibration calibration) {
+        return stats.outputChars > 0
+                ? TokenEstimates.completionTokens(stats.output, stats.outputChars, calibration)
+                : stats.contentChunks;
     }
 
     /**
@@ -698,8 +740,12 @@ public class ChatCompletionController {
         int status;
         Outcome outcome;
         JsonNode usage;
+        ObjectNode request;
         int promptEstimate;
         int contentChunks;
+        /** 模型已经输出的文字（正文、推理、工具调用），没有 usage 时用分词器估输出 token；outputChars 是总字符数 */
+        final StringBuilder output = new StringBuilder();
+        long outputChars;
         int attempts;
 
         /** data 已经是翻译后的 OpenAI 格式，所以对所有厂商都用同一套判断。 */
@@ -707,11 +753,16 @@ public class ChatCompletionController {
             // 模型真正"开始输出"的 chunk：第一个用来算 TTFT，总数用来在没有 usage 时估算输出 token。
             // 两种都算：带非空文字的，和带工具调用的。agent 的一轮回复经常只有工具调用、没有文字，
             // 只看文字的话，这种请求的 TTFT 会是空的，客户端中途断开时输出 token 也会估成 0（少收钱）
-            if (isOutput(data)) {
+            boolean output = isOutput(data);
+            if (output) {
                 contentChunks++;
                 if (firstTokenNanos < 0) {
                     firstTokenNanos = System.nanoTime();
                 }
+            }
+            // 推理内容（DeepSeek 的 reasoning_content）不算首 token，但同样按输出 token 收费，所以也要攒
+            if (output || data.contains("\"reasoning_content\":\"")) {
+                outputChars += TokenEstimates.appendStreamOutput(this.output, data);
             }
             if (data.contains("\"usage\"")) {
                 JsonNode parsed = owner.extractUsage(data.getBytes(StandardCharsets.UTF_8));

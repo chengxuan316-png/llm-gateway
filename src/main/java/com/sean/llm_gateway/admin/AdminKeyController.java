@@ -31,6 +31,8 @@ import com.sean.llm_gateway.quota.UsageLogRepository;
  *   PUT  /admin/keys/{id}/limits      修改 RPM/TPM 上限（null 表示不限）
  *   POST /admin/keys/{id}/topup       充值
  *   GET  /admin/keys/{id}/usage       累计用量和最近的请求
+ *   GET  /admin/keys/{id}/repeats     完全相同的请求占多少
+ *   GET  /admin/keys/{id}/estimate-accuracy  token 估算误差（影子估算）
  */
 @RestController
 @RequestMapping("/admin/keys")
@@ -153,6 +155,40 @@ public class AdminKeyController {
                     "repeatRate", requests == 0 ? 0.0 : Math.round(1000.0 * repeats / requests) / 1000.0);
         }).toList();
         return ResponseEntity.ok(Map.of("hours", hours, "windowMinutes", windowMinutes, "clients", clients));
+    }
+
+    /**
+     * token 估算的误差（需要打开影子估算 gateway.quota.estimate-shadow-rate）。每行一个模型 × 来源 × 估算方式：
+     * completionMape / chunkMape 是分词器估算和按 chunk 数估算的平均相对误差；
+     * completionRatio = 真实 / 估算，乘到当前系数上就是建议的新系数。
+     */
+    @GetMapping("/{id}/estimate-accuracy")
+    public ResponseEntity<?> estimateAccuracy(@PathVariable long id, @RequestParam(defaultValue = "24") int hours) {
+        if (apiKeyService.get(id).isEmpty()) {
+            return notFound(id);
+        }
+        List<Map<String, Object>> rows = usageLogs.estimateAccuracy(id, Math.clamp(hours, 1, 24 * 30)).stream()
+                .map(row -> {
+                    Map<String, Object> view = new java.util.LinkedHashMap<>(row);
+                    view.put("completionRatio", ratio(row.get("completion_tokens"), row.get("est_completion_tokens")));
+                    view.put("promptRatio", ratio(row.get("prompt_tokens"), row.get("est_prompt_tokens")));
+                    for (String mape : List.of("completion_mape", "chunk_mape", "prompt_mape")) {
+                        view.put(mape, round(row.get(mape)));
+                    }
+                    return (Map<String, Object>) view;
+                }).toList();
+        return ResponseEntity.ok(Map.of("hours", hours, "rows", rows));
+    }
+
+    private static Double ratio(Object actual, Object estimate) {
+        if (!(actual instanceof Number a) || !(estimate instanceof Number e) || e.doubleValue() == 0) {
+            return null;
+        }
+        return round(a.doubleValue() / e.doubleValue());
+    }
+
+    private static Double round(Object value) {
+        return value instanceof Number n ? Math.round(n.doubleValue() * 1000) / 1000.0 : null;
     }
 
     private static boolean isNegative(Integer value) {

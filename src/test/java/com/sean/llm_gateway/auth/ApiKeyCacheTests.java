@@ -43,7 +43,8 @@ class ApiKeyCacheTests {
             new GatewayProperties.Quota(java.time.Duration.ofSeconds(60), 1024, 100,
                     java.time.Duration.ofSeconds(1), "unused", org.springframework.util.unit.DataSize.ofMegabytes(16),
                     java.time.Duration.ofMillis(10), "unused", java.time.Duration.ofSeconds(5),
-                    java.time.Duration.ofMinutes(15)), null, 3, null);
+                    java.time.Duration.ofMinutes(15), true, java.time.Duration.ofSeconds(5),
+                    java.time.Duration.ofSeconds(5), 0), null, 3, null);
 
     private ApiKeyCache newCache() {
         when(redis.opsForValue()).thenReturn(values);

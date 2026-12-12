@@ -35,3 +35,5 @@ build/
 ### 用量日志落盘目录（运行时生成） ###
 data/
 chaos/out/
+cluster/out/
+eval/out/

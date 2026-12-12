@@ -57,9 +57,20 @@ public class QuotaService {
     private final UsageLogRepository usage;
     private final long windowMillis;
     private final long reservationTimeoutMillis;
+    private final io.micrometer.core.instrument.Counter degradedAdmissions;
 
     public QuotaService(StringRedisTemplate redis, RedisGuard redisGuard, UsageLogRepository usage,
                         GatewayProperties properties) {
+        this(redis, redisGuard, usage, properties, new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public QuotaService(StringRedisTemplate redis, RedisGuard redisGuard, UsageLogRepository usage,
+                        GatewayProperties properties, io.micrometer.core.instrument.MeterRegistry meters) {
+        // 失败放行的次数：这些请求没经过限流和余额检查。多实例实验里，Redis 命令超时就会让总放行数略超 RPM
+        this.degradedAdmissions = io.micrometer.core.instrument.Counter.builder("gateway.quota.admit.degraded")
+                .description("Requests allowed without a rate limit or balance check because Redis was unavailable")
+                .register(meters);
         this.redis = redis;
         this.redisGuard = redisGuard;
         this.usage = usage;
@@ -117,7 +128,8 @@ public class QuotaService {
         List<String> keys = List.of(
                 tag + ":rpm:" + window, tag + ":rpm:" + (window - 1),
                 tag + ":tpm:" + window, tag + ":tpm:" + (window - 1),
-                balanceKey(key.id()), reservationKey(key.id(), requestId), reservationsKey(key.id()));
+                balanceKey(key.id()), reservationKey(key.id(), requestId), reservationsKey(key.id()),
+                balanceVersionKey(key.id()));
         Admission admission = new Admission(key.id(), key.metered(), keys.get(2), tokens, cost, requestId);
 
         try {
@@ -140,6 +152,7 @@ public class QuotaService {
             // 故意选择"失败放行"（fail-open）：Redis 挂了时，宁可短时间不限流，也不能让所有请求都失败。
             // 钱不会因此算错：用量日志照样写数据库，数据库余额照样扣，只是这段时间可能透支一点
             log.warn("quota check unavailable, allowing request for key {}: {}", key.id(), e.getMessage());
+            degradedAdmissions.increment();
             return new Allowed(admission, true);
         }
     }
@@ -160,7 +173,8 @@ public class QuotaService {
         try {
             redisGuard.call(() -> redis.execute(SETTLE,
                     List.of(a.tpmKey(), balanceKey(a.keyId()), reservationKey(a.keyId(), a.requestId()),
-                            reconciledKey(a.keyId(), a.requestId()), reservationsKey(a.keyId())),
+                            reconciledKey(a.keyId(), a.requestId()), reservationsKey(a.keyId()),
+                            balanceVersionKey(a.keyId())),
                     String.valueOf(tokenDelta), String.valueOf(a.metered() ? actualCost : 0),
                     a.metered() ? "1" : "0", String.valueOf(RESERVATION_TTL.toMillis()), a.requestId()));
             return true;
@@ -178,7 +192,7 @@ public class QuotaService {
     public boolean reconcile(long keyId, String requestId, long actualCost) {
         Long applied = redisGuard.call(() -> redis.execute(RECONCILE,
                 List.of(balanceKey(keyId), reservationKey(keyId, requestId), reconciledKey(keyId, requestId),
-                        reservationsKey(keyId)),
+                        reservationsKey(keyId), balanceVersionKey(keyId)),
                 String.valueOf(actualCost), String.valueOf(RECONCILED_TTL.toMillis()), requestId));
         return applied != null && applied == 1;
     }
@@ -227,7 +241,8 @@ public class QuotaService {
                     redis.opsForZSet().rangeByScore(registry, Double.NEGATIVE_INFINITY, nowMillis, 0, 500));
             for (String requestId : expired == null ? Set.<String>of() : expired) {
                 Long refunded = redisGuard.call(() -> redis.execute(RELEASE,
-                        List.of(balanceKey(keyId), reservationKey(keyId, requestId), registry), requestId));
+                        List.of(balanceKey(keyId), reservationKey(keyId, requestId), registry,
+                                balanceVersionKey(keyId)), requestId));
                 if (refunded != null && refunded > 0) {
                     count++;
                     micros += refunded;
@@ -252,6 +267,7 @@ public class QuotaService {
         }
         List<String> keys = new ArrayList<>();
         keys.add(balanceKey(keyId));
+        keys.add(balanceVersionKey(keyId));
         snapshot.pendingRequestIds().forEach(id -> keys.add(reconciledKey(keyId, id)));
         Long loaded = redisGuard.call(() -> redis.execute(LOAD_BALANCE, keys,
                 String.valueOf(snapshot.balanceMicros()), String.valueOf(RECONCILED_TTL.toMillis())));
@@ -276,6 +292,14 @@ public class QuotaService {
 
     static String balanceKey(long keyId) {
         return "gw:{k" + keyId + "}:bal";
+    }
+
+    /**
+     * 余额版本：每次从数据库重新加载余额就加一。预扣记下自己扣在哪个版本上，
+     * 充值（删掉余额、重新加载）时还在进行的请求，结算和退回时就不会把预扣退到新余额上
+     */
+    static String balanceVersionKey(long keyId) {
+        return "gw:{k" + keyId + "}:balv";
     }
 
     /** 同一个 hash tag：和余额在同一个分片上，Lua 脚本才能一起操作 */
