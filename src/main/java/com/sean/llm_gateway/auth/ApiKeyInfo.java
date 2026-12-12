@@ -12,15 +12,22 @@ import java.time.ZoneId;
  * @param rpmLimit         每分钟最多请求数，null 不限
  * @param tpmLimit         每分钟最多 token 数，null 不限
  * @param metered          是否计费（数据库里余额不是 null）
+ * @param degradationMode  Redis 不可用时的限流策略，null 用全局默认（见 quota.DegradedLimiter）
  */
 public record ApiKeyInfo(long id, String name, String status, Long expiresAtEpochMs,
-                         Integer rpmLimit, Integer tpmLimit, boolean metered) {
+                         Integer rpmLimit, Integer tpmLimit, boolean metered, String degradationMode) {
+
+    public ApiKeyInfo(long id, String name, String status, Long expiresAtEpochMs, Integer rpmLimit, Integer tpmLimit,
+                      boolean metered) {
+        this(id, name, status, expiresAtEpochMs, rpmLimit, tpmLimit, metered, null);
+    }
 
     static ApiKeyInfo from(ApiKeyEntity entity) {
         Long expiresAt = entity.getExpiresAt() == null ? null
                 : entity.getExpiresAt().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
         return new ApiKeyInfo(entity.getId(), entity.getName(), entity.getStatus(), expiresAt,
-                entity.getRpmLimit(), entity.getTpmLimit(), entity.getBalanceMicros() != null);
+                entity.getRpmLimit(), entity.getTpmLimit(), entity.getBalanceMicros() != null,
+                entity.getDegradationMode());
     }
 
     /** 过期要在每次请求时判断，不能只在写缓存时判断：缓存里的 key 可能在缓存期间到期。 */

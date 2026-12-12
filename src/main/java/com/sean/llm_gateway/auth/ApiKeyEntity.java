@@ -25,6 +25,8 @@ public class ApiKeyEntity {
     private LocalDateTime createdAt;
     private LocalDateTime expiresAt;
     /** 每分钟最多请求数，null 不限 */
+    /** Redis 不可用时的限流策略（FAIL_OPEN / LOCAL_FALLBACK / FAIL_CLOSED），null 用全局默认 */
+    private String degradationMode;
     private Integer rpmLimit;
     /** 每分钟最多 token 数，null 不限 */
     private Integer tpmLimit;

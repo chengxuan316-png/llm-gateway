@@ -30,7 +30,13 @@ docker compose --profile monitoring up -d     # MySQL、Redis、Prometheus（:90
 | `gateway_billing_accepting` | gauge | | 1 正常；0 表示账单存不进去，计费 key 的请求正在被拒绝 |
 | `gateway_usage_journal_not_durable_total` | counter | | fsync 超过 1 秒、没等落盘就结算的计费记录 |
 | `gateway_quota_reservations_released_total` | counter | | 超时没结算、被退回的预扣（通常意味着有网关进程被强杀） |
-| `gateway_quota_admit_degraded_total` | counter | | Redis 不可用时失败放行的请求（没经过限流和余额检查） |
+| `gateway_quota_admit_degraded_total` | counter | | Redis 不可用时放行的请求（没经过 Redis 的限流和余额检查） |
+| `gateway_quota_degraded_total` | counter | decision | 降级准入的决定：allowed / rejected（本地额度用完）/ paused（应急预算用完或故障太久） |
+| `gateway_cluster_instances` | gauge | | 存活的网关实例数（Redis 不可用时是故障前看到的值），降级时按它分本地额度 |
+| `gateway_usage_journal_backlog_age_seconds` | gauge | | 最老一条还没写进数据库的记录等了多久 |
+| `gateway_usage_journal_disk_used_percent` | gauge | | 本地日志所在磁盘的使用率 |
+| `gateway_usage_journal_corrupt_lines_total` | counter | | 校验和对不上的日志行（磁盘或文件系统损坏），已挪到 bad-lines.jsonl |
+| `gateway_usage_journal_corrupt_checkpoints_total` | counter | | 检查点损坏、从最老的段重放的次数 |
 | `gateway_quota_reconcile_applied_total` / `..._skipped_total` | counter | | 对账补进 Redis 的 / 发现已经补过而跳过的 |
 | `resilience4j_circuitbreaker_state` | gauge | name, state | 每个上游和 Redis 的熔断状态 |
 
@@ -78,3 +84,7 @@ TRACING_EXPORT=true ./mvnw spring-boot:run    # 默认不导出：没开 Tempo �
 | 计费请求被暂停 | `min(gateway_billing_accepting) == 0` |
 | 日志写不进去（在走数据库） | `increase(gateway_usage_journal_append_failures_total[5m]) > 0` |
 | 用量写库积压 | `max(gateway_usage_journal_lag_bytes) > 10e6` |
+| 账单等待入库太久 | `max(gateway_usage_journal_backlog_age_seconds) > 300` |
+| 日志磁盘快满 | `max(gateway_usage_journal_disk_used_percent) > 80` |
+| 日志损坏 | `increase(gateway_usage_journal_corrupt_lines_total[1h]) > 0` |
+| Redis 降级中 | `increase(gateway_quota_degraded_total[1m]) > 0` |

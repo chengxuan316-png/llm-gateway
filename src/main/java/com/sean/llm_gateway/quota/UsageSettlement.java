@@ -40,6 +40,8 @@ public class UsageSettlement {
     private final UsageLogWriter writer;
     private final QuotaService quota;
     private final boolean syncBeforeSettle;
+    /** 结算的截止时间：记账之后这么久还没在 Redis 执行，就不扣了（写库线程的宽限期的一半） */
+    private final java.time.Duration settleWindow;
 
     volatile Consumer<Stage> crashpoint = stage -> {
     };
@@ -53,13 +55,22 @@ public class UsageSettlement {
 
     @Autowired
     public UsageSettlement(UsageLogWriter writer, QuotaService quota, GatewayProperties properties) {
-        this(writer, quota, properties.quota().usageSyncBeforeSettle());
+        this(writer, quota, properties.quota().usageSyncBeforeSettle(),
+                properties.quota().usageSettleGrace().dividedBy(2));
+        // 账单入库、不需要对账之后，Redis 里的"已结算"标记就没用了：删掉，不靠过期
+        writer.onSettledInDatabase(quota::forgetSettlements);
     }
 
     UsageSettlement(UsageLogWriter writer, QuotaService quota, boolean syncBeforeSettle) {
+        this(writer, quota, syncBeforeSettle, java.time.Duration.ofSeconds(30));
+    }
+
+    UsageSettlement(UsageLogWriter writer, QuotaService quota, boolean syncBeforeSettle,
+                    java.time.Duration settleWindow) {
         this.writer = writer;
         this.quota = quota;
         this.syncBeforeSettle = syncBeforeSettle;
+        this.settleWindow = settleWindow;
     }
 
     /**
@@ -80,16 +91,27 @@ public class UsageSettlement {
         boolean metered = admission.admission().metered();
         if (metered && syncBeforeSettle) {
             // 不计费的 key 没有钱要对，不用等 fsync
-            ticket = writer.makeDurable(ticket, record, DURABLE_TIMEOUT);
+            ticket = writer.makeDurable(ticket, record);
             crashpoint.accept(Stage.DURABLE);
         }
         if (metered && ticket.stored() == UsageLogWriter.Stored.LOST) {
             // 账单哪里都没存住：不在 Redis 扣钱，预扣到期退回。少收一次钱，但不会出现"扣了钱却没有账单"
             return new Result(ticket.stored(), true);
         }
-        boolean settled = quota.settle(admission, actualTokens, actualCost);
+        if (metered && syncBeforeSettle && !ticket.durable() && writer.strict()) {
+            // STRICT：没确认落盘就不扣钱。记录在页缓存里，多半能写进数据库，那时按待对账由对账扣上；
+            // 万一断电丢了，预扣到期退回，两边都不收
+            writer.settlementResult(ticket, record.requestId(), false, null);
+            return new Result(ticket.stored(), true);
+        }
+        // 截止时间从记账时算起：写库线程等结算结果的宽限期也从这时算，截止时间是宽限期的一半，
+        // 所以 Redis 真正执行结算时，写库线程一定还在等它的结果，不会已经按待对账写了库
+        long deadline = record.createdAt().atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+                + settleWindow.toMillis();
+        long result = quota.settle(admission, actualTokens, actualCost, deadline);
         crashpoint.accept(Stage.SETTLED);
-        writer.settlementResult(ticket, record.requestId(), settled);
+        boolean settled = result >= 0 || result == QuotaService.UNMETERED;
+        writer.settlementResult(ticket, record.requestId(), settled, result >= 0 ? result : null);
         crashpoint.accept(Stage.ACKNOWLEDGED);
         return new Result(ticket.stored(), !settled);
     }

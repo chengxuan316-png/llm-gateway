@@ -29,7 +29,10 @@ import java.util.stream.Stream;
  * - 后台线程每 fsyncInterval 统一 fsync 一次：防的是断电、内核崩溃。最坏丢最后这一个间隔的记录。
  *   如果让每个请求都等 fsync，延迟会多出毫秒级，这是有意的取舍
  *
- * 文件组织：目录里按序号命名的段文件 seg-00000000000000000001.jsonl，一行一条 JSON 记录。
+ * 文件组织：目录里按序号命名的段文件 seg-00000000000000000001.jsonl，一行一条记录：
+ * "c:" + 8 位十六进制的 CRC32C + 空格 + JSON。校验和防的是静默损坏：磁盘或文件系统翻了一位，
+ * JSON 可能照样能解析（费用 13 变成 93），没有校验和就会悄悄记错账。校验不过的行原样挪到一边，不写库。
+ * 没有前缀、以 { 开头的是升级前的旧格式，照常读。
  * 写满 segmentBytes 就换下一个段。启动时总是新开一个段，不往上次可能写到一半（进程被强杀）的段后面追加。
  * 目录用文件锁独占：两个网关实例误配到同一个目录会直接启动失败，而不是互相覆盖。
  *
@@ -68,6 +71,8 @@ public class UsageJournal implements AutoCloseable {
     /** 故障注入（测试用）：让下一次追加或 fsync 失败，模拟磁盘满、磁盘坏 */
     volatile boolean failAppends;
     volatile boolean failFsyncs;
+    /** 故障注入（测试用）：每次 fsync 前先等这么久，模拟磁盘很慢 */
+    volatile long slowFsyncMillis;
 
     /** 正在写的段：序号、文件、已经完整写入的字节数（消费者只读到这里，不会读到半条）。 */
     static final class Segment {
@@ -116,7 +121,8 @@ public class UsageJournal implements AutoCloseable {
      * @return 追加之后的累计位置，交给 {@link #awaitDurable} 等它落盘
      * @throws UncheckedIOException 磁盘写不进去（满了、坏了），或者之前 fsync 失败过、还没恢复
      */
-    public long append(byte[] line) {
+    public long append(byte[] payload) {
+        byte[] line = frame(payload);
         ByteBuffer buffer = ByteBuffer.allocate(line.length + 1).put(line).put((byte) '\n').flip();
         lock.lock();
         try {
@@ -206,6 +212,13 @@ public class UsageJournal implements AutoCloseable {
                 segment.dirty = false;
                 if (failFsyncs) {
                     throw new IOException("injected: fsync failed (EIO)");
+                }
+                if (slowFsyncMillis > 0) {
+                    try {
+                        Thread.sleep(slowFsyncMillis);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
                 }
                 segment.channel.force(false);
             }
@@ -312,6 +325,47 @@ public class UsageJournal implements AutoCloseable {
 
     long appendedPosition() {
         return appended;
+    }
+
+    // ------------------------------------------------------------ 行格式
+
+    private static final byte[] CRC_PREFIX = {'c', ':'};
+    private static final int HEADER = 2 + 8 + 1; // "c:" + 8 位十六进制 + 空格
+
+    static byte[] frame(byte[] payload) {
+        java.util.zip.CRC32C crc = new java.util.zip.CRC32C();
+        crc.update(payload);
+        byte[] line = new byte[HEADER + payload.length];
+        String hex = String.format("%08x", crc.getValue());
+        line[0] = 'c';
+        line[1] = ':';
+        for (int i = 0; i < 8; i++) {
+            line[2 + i] = (byte) hex.charAt(i);
+        }
+        line[10] = ' ';
+        System.arraycopy(payload, 0, line, HEADER, payload.length);
+        return line;
+    }
+
+    /** 一行里真正的记录内容在哪里；校验不过时 valid 为 false */
+    record Payload(int start, int length, boolean valid) {
+    }
+
+    static Payload unframe(byte[] bytes, int start, int length) {
+        if (length >= HEADER && bytes[start] == CRC_PREFIX[0] && bytes[start + 1] == CRC_PREFIX[1]
+                && bytes[start + 10] == ' ') {
+            long expected;
+            try {
+                expected = Long.parseLong(new String(bytes, start + 2, 8, java.nio.charset.StandardCharsets.US_ASCII), 16);
+            } catch (NumberFormatException e) {
+                return new Payload(start, length, false);
+            }
+            java.util.zip.CRC32C crc = new java.util.zip.CRC32C();
+            crc.update(bytes, start + HEADER, length - HEADER);
+            return new Payload(start + HEADER, length - HEADER, crc.getValue() == expected);
+        }
+        // 升级前的旧格式：整行就是 JSON，没有校验和
+        return new Payload(start, length, length > 0 && bytes[start] == '{');
     }
 
     // ------------------------------------------------------------ 给消费者用的只读视图

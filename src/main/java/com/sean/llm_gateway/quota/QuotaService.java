@@ -3,6 +3,7 @@ package com.sean.llm_gateway.quota;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -49,8 +50,18 @@ public class QuotaService {
 
     /** 预扣记录保留多久：比任何一个请求都长得多，过期只是兜底清理 */
     static final Duration RESERVATION_TTL = Duration.ofHours(24);
-    /** "已对账"标记保留多久：比任何一条待对账记录等待的时间都长 */
-    static final Duration RECONCILED_TTL = Duration.ofDays(7);
+    /**
+     * "已结算"标记的兜底过期时间。正常情况下标记在账单入库（不需要对账）或对账完成之后就被显式删除，
+     * 只有删除失败才靠它回收；本地日志的积压时间有上限（超过就暂停计费请求，见 UsageLogWriter），
+     * 上限远小于这个时间，所以标记不会在它保护的账单入库之前过期。
+     */
+    static final Duration MARKER_TTL = Duration.ofDays(30);
+
+    /** 结算的结果，见 settle.lua 的返回值 */
+    public static final long NO_BALANCE = -1;
+    public static final long TOO_LATE = -2;
+    public static final long UNMETERED = -3;
+    public static final long FAILED = Long.MIN_VALUE;
 
     private final StringRedisTemplate redis;
     private final RedisGuard redisGuard;
@@ -58,15 +69,19 @@ public class QuotaService {
     private final long windowMillis;
     private final long reservationTimeoutMillis;
     private final io.micrometer.core.instrument.Counter degradedAdmissions;
+    /** Redis 不可用时的三级降级；null 时退回旧的失败放行（只在单元测试里） */
+    private final DegradedLimiter degraded;
 
     public QuotaService(StringRedisTemplate redis, RedisGuard redisGuard, UsageLogRepository usage,
                         GatewayProperties properties) {
-        this(redis, redisGuard, usage, properties, new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        this(redis, redisGuard, usage, properties, new io.micrometer.core.instrument.simple.SimpleMeterRegistry(), null);
     }
 
     @org.springframework.beans.factory.annotation.Autowired
     public QuotaService(StringRedisTemplate redis, RedisGuard redisGuard, UsageLogRepository usage,
-                        GatewayProperties properties, io.micrometer.core.instrument.MeterRegistry meters) {
+                        GatewayProperties properties, io.micrometer.core.instrument.MeterRegistry meters,
+                        DegradedLimiter degraded) {
+        this.degraded = degraded;
         // 失败放行的次数：这些请求没经过限流和余额检查。多实例实验里，Redis 命令超时就会让总放行数略超 RPM
         this.degradedAdmissions = io.micrometer.core.instrument.Counter.builder("gateway.quota.admit.degraded")
                 .description("Requests allowed without a rate limit or balance check because Redis was unavailable")
@@ -78,7 +93,8 @@ public class QuotaService {
         this.reservationTimeoutMillis = properties.quota().reservationTimeout().toMillis();
     }
 
-    public enum Reason { REQUESTS, TOKENS, BALANCE }
+    /** UNAVAILABLE：Redis 不可用，按降级策略拒绝（应急预算用完、故障持续太久、或者这个 key 选了 FAIL_CLOSED） */
+    public enum Reason { REQUESTS, TOKENS, BALANCE, UNAVAILABLE }
 
     public sealed interface Decision permits Allowed, Rejected {
     }
@@ -134,13 +150,20 @@ public class QuotaService {
 
         try {
             List<?> result = runAdmit(keys, nowMillis, key, tokens, cost, requestId);
-            if (code(result) == 3) {
-                // Redis 里还没有这个 key 的余额（第一次使用、Redis 重启过、或刚充值）：从数据库加载后重试一次
+            // Redis 里还没有这个 key 的余额（第一次使用、Redis 重启过、或刚充值）：从数据库重建后再试。
+            // 重建和再试之间余额可能又被删掉（又一笔充值），所以最多重试几次，而不是把"余额不存在"当成余额不足拒绝
+            for (int attempt = 0; attempt < 3 && code(result) == 3; attempt++) {
                 if (!loadBalance(key.id())) {
                     // 数据库里余额已经是 NULL（刚改成不计费），缓存里的 metered 还没过期：按不计费处理
                     return admit(withoutMetering(key), route, estimatedPromptTokens, estimatedCompletionTokens, nowMillis);
                 }
                 result = runAdmit(keys, nowMillis, key, tokens, cost, requestId);
+            }
+            if (code(result) == 3) {
+                throw new IllegalStateException("balance of key " + key.id() + " keeps disappearing from Redis");
+            }
+            if (degraded != null) {
+                degraded.redisHealthy();
             }
             return switch ((int) code(result)) {
                 case 0 -> new Allowed(admission, false);
@@ -149,38 +172,70 @@ public class QuotaService {
                 default -> new Rejected(Reason.BALANCE, number(result, 1), 0);
             };
         } catch (RuntimeException e) {
-            // 故意选择"失败放行"（fail-open）：Redis 挂了时，宁可短时间不限流，也不能让所有请求都失败。
-            // 钱不会因此算错：用量日志照样写数据库，数据库余额照样扣，只是这段时间可能透支一点
-            log.warn("quota check unavailable, allowing request for key {}: {}", key.id(), e.getMessage());
-            degradedAdmissions.increment();
-            return new Allowed(admission, true);
+            // Redis 不可用：三级降级（DegradedLimiter）。短时间内按本地保守额度和应急预算放行，时间长了暂停计费请求。
+            // 钱不会因此算错：放行的请求照样记账、扣数据库余额，账单带待对账标记，Redis 恢复后补进去
+            log.warn("quota check unavailable for key {}: {}", key.id(), e.getMessage());
+            Decision decision = degraded == null ? new Allowed(admission, true)
+                    : degraded.admit(key, admission, tokens, cost);
+            if (decision instanceof Allowed) {
+                degradedAdmissions.increment();
+            }
+            return decision;
         }
     }
 
-    /**
-     * 结算。actualTokens / actualCost 是这次请求真实（或估算）的用量。
-     *
-     * @return Redis 的余额是否已经和这个请求对上了。false（降级放行的请求，或 Redis 此刻不可用）时，
-     *         调用方把这个请求的用量日志标成 redis_pending，Redis 恢复后由 {@link #reconcile} 补上。
-     *         TPM 计数不对账：它会在窗口结束时自然清零
-     */
+    /** 不关心版本的调用方（测试）：截止时间给 1 分钟。true = 费用已经扣在 Redis 余额上（或者不计费） */
     public boolean settle(Allowed allowed, int actualTokens, long actualCost) {
+        long result = settle(allowed, actualTokens, actualCost, System.currentTimeMillis() + 60_000);
+        return result >= 0 || result == UNMETERED;
+    }
+
+    /**
+     * 结算：把实际费用扣在 Redis 余额上，退补准入时的预扣。
+     *
+     * @param deadlineMillis 截止时间（Unix 毫秒）。Redis 执行脚本时已经过了就不扣（返回 {@link #TOO_LATE}），
+     *                       交给对账：写库线程等结算结果有宽限期，太晚的结算可能和对账各扣一次
+     * @return 费用扣在了哪个版本的余额上（>= 0）；没扣：{@link #NO_BALANCE}、{@link #TOO_LATE}、
+     *         {@link #FAILED}（降级放行的请求、Redis 不可用或超时）；不计费：{@link #UNMETERED}。
+     *         没扣的，账单按待对账入库，由 {@link #reconcile} 补上。TPM 计数不对账：它会在窗口结束时自然清零
+     */
+    public long settle(Allowed allowed, int actualTokens, long actualCost, long deadlineMillis) {
         if (allowed.degraded()) {
-            return false;
+            return FAILED;
         }
         Admission a = allowed.admission();
         long tokenDelta = (long) actualTokens - a.reservedTokens();
         try {
-            redisGuard.call(() -> redis.execute(SETTLE,
+            Long result = redisGuard.call(() -> redis.execute(SETTLE,
                     List.of(a.tpmKey(), balanceKey(a.keyId()), reservationKey(a.keyId(), a.requestId()),
                             reconciledKey(a.keyId(), a.requestId()), reservationsKey(a.keyId()),
                             balanceVersionKey(a.keyId())),
                     String.valueOf(tokenDelta), String.valueOf(a.metered() ? actualCost : 0),
-                    a.metered() ? "1" : "0", String.valueOf(RESERVATION_TTL.toMillis()), a.requestId()));
-            return true;
+                    a.metered() ? "1" : "0", String.valueOf(MARKER_TTL.toMillis()), a.requestId(),
+                    String.valueOf(deadlineMillis)));
+            return result == null ? FAILED : result;
         } catch (RuntimeException e) {
             log.warn("quota settle failed for key {}, will reconcile: {}", a.keyId(), e.getMessage());
-            return false;
+            return FAILED;
+        }
+    }
+
+    /**
+     * 删掉"已结算"标记：账单已经入库且不需要对账，或者对账已经完成，标记就没用了。
+     * 删不掉也没关系，标记会在 {@link #MARKER_TTL} 后过期。
+     */
+    public void forgetSettlements(Map<Long, List<String>> requestIdsByKey) {
+        if (requestIdsByKey.isEmpty()) {
+            return;
+        }
+        try {
+            redisGuard.run(() -> requestIdsByKey.forEach((keyId, ids) -> {
+                if (!ids.isEmpty()) {
+                    redis.delete(ids.stream().map(id -> reconciledKey(keyId, id)).toList());
+                }
+            }));
+        } catch (RuntimeException e) {
+            log.debug("could not delete settlement markers, they will expire: {}", e.getMessage());
         }
     }
 
@@ -193,16 +248,23 @@ public class QuotaService {
         Long applied = redisGuard.call(() -> redis.execute(RECONCILE,
                 List.of(balanceKey(keyId), reservationKey(keyId, requestId), reconciledKey(keyId, requestId),
                         reservationsKey(keyId), balanceVersionKey(keyId)),
-                String.valueOf(actualCost), String.valueOf(RECONCILED_TTL.toMillis()), requestId));
+                String.valueOf(actualCost), String.valueOf(MARKER_TTL.toMillis()), requestId));
         return applied != null && applied == 1;
     }
 
-    /** 充值或改为计费后调用：删掉 Redis 里的余额，下次请求时从数据库重新加载。 */
-    public void resetBalance(long keyId) {
+    /**
+     * 充值或改为计费后调用：删掉 Redis 里的余额，下次请求时从数据库重建。
+     *
+     * @return false：Redis 不可用，没删掉。调用方要留下待办（api_keys.balance_reset_seq），由对账任务重试，
+     *         否则 Redis 会一直用不含这笔充值的旧余额
+     */
+    public boolean resetBalance(long keyId) {
         try {
             redisGuard.call(() -> redis.delete(balanceKey(keyId)));
+            return true;
         } catch (RuntimeException e) {
-            log.warn("could not reset cached balance for key {}: {}", keyId, e.getMessage());
+            log.warn("could not reset cached balance for key {}, will retry: {}", keyId, e.getMessage());
+            return false;
         }
     }
 
@@ -255,26 +317,47 @@ public class QuotaService {
     }
 
     /**
-     * 从数据库加载余额。数据库余额里已经扣了还在等对账的请求，所以加载的同时把它们标成"已对账"，
-     * 否则对账任务会在加载后的余额上再扣一次。余额和待对账列表在同一个事务里读，彼此一致。
+     * 从数据库重建 Redis 余额。
+     *
+     * 在一个数据库事务里：锁住 api_keys 这一行、读余额和待对账的账单、给余额分配新版本（balance_version + 1），
+     * 执行 load_balance.lua，成功才提交。持有行锁期间这个 key 的账单写不进数据库（写库也锁这一行），所以：
+     *   - 快照之前入库的账单，数据库余额里已经扣了；其中标着待对账的，在新版本上标成"已扣"，对账不会再扣；
+     *   - 快照之后才入库的账单，它们的费用如果扣在旧版本的 Redis 余额上（版本比新版本旧），
+     *     入库时被标成待对账，由对账扣在新版本上（见 UsageLogRepository.saveBatch）。
+     * 两种情况都不会漏扣、也不会扣两次。
+     *
+     * 提交失败（Redis 已经写了新余额，数据库却回滚了）：删掉刚写的余额，下次重建。
      *
      * @return false 表示数据库里这个 key 不计费
      */
     private boolean loadBalance(long keyId) {
-        UsageLogRepository.BalanceSnapshot snapshot = usage.balanceWithPending(keyId);
-        if (snapshot.balanceMicros() == null) {
-            return false;
+        try {
+            return usage.reloadBalance(keyId, snapshot -> {
+                List<String> keys = new ArrayList<>();
+                keys.add(balanceKey(keyId));
+                keys.add(balanceVersionKey(keyId));
+                snapshot.pendingRequestIds().forEach(id -> keys.add(reconciledKey(keyId, id)));
+                Long loaded = redisGuard.call(() -> redis.execute(LOAD_BALANCE, keys,
+                        String.valueOf(snapshot.balanceMicros()), String.valueOf(snapshot.version()),
+                        String.valueOf(MARKER_TTL.toMillis())));
+                if (loaded != null && loaded == -1) {
+                    // Redis 里的版本比数据库分配的还新（升级前 Redis 自己递增过版本）：把数据库的版本推到它前面再来
+                    String current = redisGuard.call(() -> redis.opsForValue().get(balanceVersionKey(keyId)));
+                    return UsageLogRepository.Reload.retryFrom(Long.parseLong(current) + 1);
+                }
+                return loaded != null && loaded == 1 ? UsageLogRepository.Reload.LOADED
+                        : UsageLogRepository.Reload.ALREADY_LOADED;
+            });
+        } catch (UsageLogRepository.CommitFailedAfterLoad e) {
+            try {
+                redisGuard.call(() -> redis.delete(balanceKey(keyId)));
+            } catch (RuntimeException ignored) {
+                // 删不掉：这份余额的版本号数据库里没有，之后入库的账单按版本比较可能对不上。只能告警
+                log.error("balance of key {} was loaded into Redis but the database rolled back, and it could not "
+                        + "be removed again", keyId);
+            }
+            throw e;
         }
-        List<String> keys = new ArrayList<>();
-        keys.add(balanceKey(keyId));
-        keys.add(balanceVersionKey(keyId));
-        snapshot.pendingRequestIds().forEach(id -> keys.add(reconciledKey(keyId, id)));
-        Long loaded = redisGuard.call(() -> redis.execute(LOAD_BALANCE, keys,
-                String.valueOf(snapshot.balanceMicros()), String.valueOf(RECONCILED_TTL.toMillis())));
-        if (loaded != null && loaded == 1 && !snapshot.pendingRequestIds().isEmpty()) {
-            usage.clearPending(snapshot.pendingRequestIds());
-        }
-        return true;
     }
 
     private static ApiKeyInfo withoutMetering(ApiKeyInfo key) {

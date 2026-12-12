@@ -84,6 +84,7 @@ public class BalanceReconciler implements SmartLifecycle {
                     Thread.sleep(interval);
                     if (!"OPEN".equals(redisGuard.state())) {
                         reconcileOnce();
+                        retryBalanceResets();
                         QuotaService.Released released = quota.releaseExpired(System.currentTimeMillis());
                         releasedReservations.increment(released.reservations());
                     }
@@ -102,9 +103,19 @@ public class BalanceReconciler implements SmartLifecycle {
      *
      * @return 这一轮真正补进 Redis 的请求数（之前补过、这次跳过的不算）
      */
+    /** 充值后没删掉的 Redis 旧余额（当时 Redis 不可用）：重试 */
+    public void retryBalanceResets() {
+        usage.pendingBalanceResets(100).forEach((keyId, seq) -> {
+            if (quota.resetBalance(keyId)) {
+                usage.balanceResetDone(keyId, seq);
+            }
+        });
+    }
+
     public int reconcileOnce() {
         int appliedNow = 0;
         while (true) {
+            java.util.Map<Long, List<String>> processed = new java.util.HashMap<>();
             int[] counts = usage.claimPending(BATCH, batch -> {
                 List<String> done = new ArrayList<>(batch.size());
                 int appliedInBatch = 0;
@@ -113,15 +124,18 @@ public class BalanceReconciler implements SmartLifecycle {
                         appliedInBatch++;
                     }
                     done.add(row.requestId());
+                    processed.computeIfAbsent(row.keyId(), k -> new ArrayList<>()).add(row.requestId());
                 }
                 return new UsageLogRepository.ClaimResult<>(done, new int[] {batch.size(), appliedInBatch});
             });
-            int processed = counts[0];
-            reconciled.increment(processed);
+            // 待对账标记已经清掉（事务提交了）：Redis 里的"已结算"标记没用了
+            quota.forgetSettlements(processed);
+            int handled = counts[0];
+            reconciled.increment(handled);
             applied.increment(counts[1]);
-            skipped.increment(processed - counts[1]);
+            skipped.increment(handled - counts[1]);
             appliedNow += counts[1];
-            if (processed < BATCH) {
+            if (handled < BATCH) {
                 return appliedNow;
             }
         }

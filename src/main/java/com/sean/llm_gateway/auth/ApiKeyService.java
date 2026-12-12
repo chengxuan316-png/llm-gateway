@@ -9,6 +9,7 @@ import org.springframework.stereotype.Service;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.sean.llm_gateway.quota.QuotaService;
+import com.sean.llm_gateway.quota.UsageLogRepository;
 
 /** 虚拟 key 的创建、查询、禁用、限额修改、充值和校验。 */
 @Service
@@ -17,8 +18,10 @@ public class ApiKeyService {
     private final ApiKeyMapper mapper;
     private final ApiKeyCache cache;
     private final QuotaService quotaService;
+    private final UsageLogRepository usage;
 
-    public ApiKeyService(ApiKeyMapper mapper, ApiKeyCache cache, QuotaService quotaService) {
+    public ApiKeyService(ApiKeyMapper mapper, ApiKeyCache cache, QuotaService quotaService, UsageLogRepository usage) {
+        this.usage = usage;
         this.mapper = mapper;
         this.cache = cache;
         this.quotaService = quotaService;
@@ -98,7 +101,9 @@ public class ApiKeyService {
 
     /**
      * 充值。对不计费的 key 充值会让它变成计费 key（余额从 0 开始加）。
-     * 余额以数据库为准：先在数据库里原子地加上金额，再删掉 Redis 里的余额，下一个请求会从数据库重建。
+     * 余额以数据库为准：先在数据库里原子地加上金额（同时记一笔"要删 Redis 旧余额"的待办），再删掉 Redis 里的余额，
+     * 下一个请求会从数据库重建（带新版本号，见 QuotaService.loadBalance）。
+     * Redis 此刻不可用、没删掉：待办留着，对账任务重试；否则 Redis 会一直用不含这笔充值的旧余额。
      */
     public boolean topUp(long id, long amountMicros) {
         ApiKeyEntity entity = mapper.selectById(id);
@@ -106,11 +111,24 @@ public class ApiKeyService {
             return false;
         }
         // 用 SQL 表达式 balance = balance + ? 而不是"读出来加完再写回"：后者在并发时会丢更新
+        long seq = usage.topUp(id, amountMicros);
+        if (quotaService.resetBalance(id)) {
+            usage.balanceResetDone(id, seq);
+        }
+        cache.invalidate(entity.getKeyHash()); // metered 可能从 false 变成 true
+        return true;
+    }
+
+    /** Redis 不可用时这个 key 的限流策略：FAIL_OPEN / LOCAL_FALLBACK / FAIL_CLOSED，null 用全局默认 */
+    public boolean setDegradationMode(long id, String mode) {
+        ApiKeyEntity entity = mapper.selectById(id);
+        if (entity == null) {
+            return false;
+        }
         mapper.update(null, new LambdaUpdateWrapper<ApiKeyEntity>()
                 .eq(ApiKeyEntity::getId, id)
-                .setSql("balance_micros = COALESCE(balance_micros, 0) + {0}", amountMicros));
-        quotaService.resetBalance(id);
-        cache.invalidate(entity.getKeyHash()); // metered 可能从 false 变成 true
+                .set(ApiKeyEntity::getDegradationMode, mode));
+        cache.invalidate(entity.getKeyHash());
         return true;
     }
 

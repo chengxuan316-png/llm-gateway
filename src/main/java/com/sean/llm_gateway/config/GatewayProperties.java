@@ -37,9 +37,73 @@ public record GatewayProperties(
         @DefaultValue Quota quota,
         @DefaultValue CircuitBreaker circuitBreaker,
         @DefaultValue("3") int maxAttempts,
-        String adminToken) {
+        String adminToken,
+        @DefaultValue Journal journal,
+        @DefaultValue Degradation degradation) {
 
+    /** 测试用：只关心前面这些配置 */
+    public GatewayProperties(Duration connectTimeout, Duration firstByteTimeout, Duration firstEventTimeout,
+                             Duration streamIdleTimeout, Map<String, Provider> providers, Map<String, ModelRoute> models,
+                             KeyCache keyCache, Quota quota, CircuitBreaker circuitBreaker, int maxAttempts,
+                             String adminToken) {
+        this(connectTimeout, firstByteTimeout, firstEventTimeout, streamIdleTimeout, providers, models, keyCache, quota,
+                circuitBreaker, maxAttempts, adminToken, Journal.DEFAULT, Degradation.DEFAULT);
+    }
+
+    /**
+     * 本地日志（计费记录的预写日志）的可靠性配置。
+     *
+     * @param durability          STRICT：记录没确认落盘（fsync 超时或失败）就不在 Redis 结算，磁盘快满或积压太久时暂停计费请求；
+     *                            BEST_EFFORT：超时后照常结算、只计数告警，磁盘和积压只告警不暂停
+     * @param flushTimeout        结算前等 fsync 最多多久
+     * @param diskWarningThreshold  日志所在磁盘用到这个百分比就告警
+     * @param diskCriticalThreshold 用到这个百分比（STRICT）暂停计费请求：再写下去，日志写不进去时账单只能走数据库
+     * @param maxBacklogAge       最老一条还没写进数据库的记录等了多久（STRICT 下超过就暂停计费请求）。
+     *                            它必须远小于 Redis "已结算"标记的兜底过期时间（30 天），对账的幂等才有保证
+     */
+    public record Journal(
+            @DefaultValue("STRICT") Durability durability,
+            @DefaultValue("1s") Duration flushTimeout,
+            @DefaultValue("80") int diskWarningThreshold,
+            @DefaultValue("95") int diskCriticalThreshold,
+            @DefaultValue("1h") Duration maxBacklogAge) {
+
+        public static final Journal DEFAULT = new Journal(Durability.STRICT, Duration.ofSeconds(1), 80, 95,
+                Duration.ofHours(1));
+
+        public enum Durability { STRICT, BEST_EFFORT }
+    }
+
+    /**
+     * Redis 不可用时怎么限流（见 quota.DegradedLimiter）。
+     *
+     * @param mode                默认策略（每个 key 可以单独设置，见 api_keys.degradation_mode）：
+     *                            FAIL_OPEN 不限流直接放行；LOCAL_FALLBACK 用本地的保守限额和应急预算，超过时长后暂停计费请求；
+     *                            FAIL_CLOSED 立即拒绝
+     * @param localShare          降级期间，整个集群放行 key 正常限额的多大比例（再按存活实例数分给每个实例）
+     * @param localRpmLimit       没设 RPM 上限的 key，降级期间整个集群每分钟最多放行多少个
+     * @param maxDegradedDuration 降级超过这么久就认为是长时间故障：计费 key 的请求暂停，不再靠应急预算
+     * @param emergencyBudget     降级期间每个 key 整个集群最多花多少（微美元，按预估费用算），再按实例数分
+     * @param assumedInstances    不知道集群有几个实例时（Redis 一启动就不可用，从没拿到过实例名单）按这么多算
+     */
+    public record Degradation(
+            @DefaultValue("LOCAL_FALLBACK") Mode mode,
+            @DefaultValue("0.5") double localShare,
+            @DefaultValue("60") int localRpmLimit,
+            @DefaultValue("30s") Duration maxDegradedDuration,
+            @DefaultValue("100000") long emergencyBudget,
+            @DefaultValue("3") int assumedInstances) {
+
+        public static final Degradation DEFAULT = new Degradation(Mode.LOCAL_FALLBACK, 0.5, 60, Duration.ofSeconds(30),
+                100_000, 3);
+
+        public enum Mode { FAIL_OPEN, LOCAL_FALLBACK, FAIL_CLOSED }
+    }
+
+    @org.springframework.boot.context.properties.bind.ConstructorBinding
     public GatewayProperties {
+        journal = journal == null ? Journal.DEFAULT : journal;
+        degradation = degradation == null ? Degradation.DEFAULT : degradation;
         providers = providers == null ? Map.of() : Map.copyOf(providers);
         models = models == null ? Map.of() : Map.copyOf(models);
     }

@@ -13,6 +13,8 @@ Experiments (each one uses fresh keys, so they can run in any order):
   kill       kill -9 one instance under load, restart it: every bill comes back, ledgers agree
   reconcile  Redis unreachable under load: afterwards three reconcilers run at once, nothing is applied twice
   cache      disable a key / change its limits / top it up on one instance: how fast the others see it
+  topup      top-ups through all instances while they settle, and Redis loses all its data midway: ledgers agree
+  degraded   Redis unreachable: local limits split across instances, then metered keys pause
 
 Usage (repo root):
     ./mvnw -DskipTests package
@@ -100,6 +102,7 @@ def start_gateway(name: str) -> None:
          f"--gateway.models.{SLOW_MODEL}.upstream-model=mock-llm",
          f"--gateway.models.{SLOW_MODEL}.input-price={PRICE_IN}",
          f"--gateway.models.{SLOW_MODEL}.output-price={PRICE_OUT}",
+         "--gateway.degradation.max-degraded-duration=6s",  # 长时间故障的门槛调短，实验等不了 30 秒
          "--logging.level.com.sean=WARN"],
         cwd=ROOT, env={**os.environ, "GATEWAY_ADMIN_TOKEN": ADMIN_TOKEN}, stdout=out, stderr=subprocess.STDOUT)
 
@@ -344,6 +347,7 @@ def action_of(action: str):
 
     return {"kill gw-3": kill, "restart gw-3": restart,
             "pause redis": lambda: sh("docker", "pause", REDIS),
+            "wipe redis": lambda: redis_cli("FLUSHALL"),  # Redis 重启且没有持久化：所有余额、预扣、标记都没了
             "unpause redis": lambda: sh("docker", "unpause", REDIS)}[action]
 
 
@@ -432,8 +436,91 @@ def exp_cache() -> None:
           f"slowest {max(seen.values()):.0f} ms", topup_ms=seen)
 
 
+def exp_topup() -> None:
+    log("== topup: 30 clients for 30 s through Nginx; top-ups through every instance; Redis wiped at 15 s")
+    keys = metered_keys("cluster-topup", 4)
+    topped = {k["id"]: 0 for k in keys}
+    stop = False
+
+    async def topups() -> None:
+        n = 0
+        async with httpx.AsyncClient(timeout=10, headers={"X-Admin-Token": ADMIN_TOKEN}) as client:
+            while not stop:
+                key = keys[n % len(keys)]
+                port = list(PORTS.values())[n % len(PORTS)]
+                n += 1
+                r = await client.post(f"http://localhost:{port}/admin/keys/{key['id']}/topup", json={"amountUsd": 0.01})
+                if r.status_code == 200:
+                    topped[key["id"]] += 10_000
+                await asyncio.sleep(0.1)
+
+    async def run() -> List[dict]:
+        nonlocal stop
+        task = asyncio.create_task(topups())
+        calls = await load(keys, 30, 30, [(15, "wipe redis")])
+        stop = True
+        await task
+        return calls
+
+    calls = asyncio.run(run())
+    for key in keys:
+        key["start"] += topped[key["id"]]
+    log(f"{len(calls)} calls, statuses {dict(Counter(c['status'] for c in calls))}, "
+        f"{sum(topped.values()) // 10_000} top-ups")
+    settle(keys, timeout=150)
+    # 余额可能刚被最后一次充值删掉：每个 key 发一个请求让它重建，再等稳定
+    async def touch() -> None:
+        async with httpx.AsyncClient(timeout=10) as client:
+            for key in keys:
+                calls.append(await send(client, NGINX, key["key"], chat_body(FAST_MODEL, 4)))
+    asyncio.run(touch())
+    settle(keys, timeout=60)
+    check_bills("topup", calls)
+    check_ledgers("topup", keys)
+
+
+def exp_degraded() -> None:
+    log("== degraded: Redis paused; a burst on an RPM 40 key, then metered requests before and after 6 s")
+    free = create_key("cluster-degraded-free", rpm=40)
+    paid = create_key("cluster-degraded-paid", balance_micros=10_000_000)
+    paid["start"] = 10_000_000
+    asyncio.run(burst(NGINX, paid["key"], chat_body(FAST_MODEL, 4), 3))  # 余额先进 Redis
+    instances = int(min(metric(p, "gateway_cluster_instances") for p in PORTS.values()))
+    sh("docker", "pause", REDIS)
+    try:
+        started = time.time()
+        calls = asyncio.run(burst(NGINX, free["key"], chat_body(FAST_MODEL, 8), 120))
+        statuses = Counter(c["status"] for c in calls)
+        share = 40 * 0.5 // instances
+        log(f"RPM 40 key with Redis paused: {dict(statuses)} ({instances} instances, local share {share:.0f} each)")
+        check("degraded: the cluster admits no more than the degraded share of the limit",
+              statuses[200] <= 40 * 0.5, f"{statuses[200]} admitted (limit 40, degraded share 20)",
+              statuses=dict(statuses))
+        check("degraded: and still serves something", statuses[200] > 0, f"{statuses[200]} admitted")
+        early = asyncio.run(burst(NGINX, paid["key"], chat_body(FAST_MODEL, 4), 10))
+        wait = 9 - (time.time() - started)  # 门槛 6 秒，留出余量：降级从第一个请求失败时才开始计时
+        if wait > 0:
+            time.sleep(wait)
+        late = asyncio.run(burst(NGINX, paid["key"], chat_body(FAST_MODEL, 4), 10))
+        free_late = asyncio.run(burst(NGINX, create_key("cluster-degraded-free2", rpm=40)["key"],
+                                      chat_body(FAST_MODEL, 4), 3))
+        log(f"metered key: early {dict(Counter(c['status'] for c in early))}, "
+            f"after 9 s {dict(Counter(c['status'] for c in late))}; unmetered after 6 s "
+            f"{dict(Counter(c['status'] for c in free_late))}")
+        check("degraded: metered requests are served at first", any(c["status"] == 200 for c in early),
+              str(dict(Counter(c["status"] for c in early))))
+        check("degraded: metered requests pause after max-degraded-duration",
+              all(c["status"] == 503 for c in late), str(dict(Counter(c["status"] for c in late))))
+        check("degraded: unmetered keys keep their local limit", any(c["status"] == 200 for c in free_late),
+              str(dict(Counter(c["status"] for c in free_late))))
+    finally:
+        sh("docker", "unpause", REDIS)
+    settle([paid], timeout=90)
+    check_ledgers("degraded", [paid])
+
+
 EXPERIMENTS = {"ratelimit": exp_ratelimit, "overdraft": exp_overdraft, "cache": exp_cache,
-               "reconcile": exp_reconcile, "kill": exp_kill}
+               "reconcile": exp_reconcile, "kill": exp_kill, "topup": exp_topup, "degraded": exp_degraded}
 
 
 def main() -> int:

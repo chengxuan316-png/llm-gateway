@@ -71,6 +71,12 @@ public class UsageLogWriter {
     private final Duration idlePoll;
     private final Duration settleGrace;
     private final Duration probeInterval;
+    private final com.sean.llm_gateway.config.GatewayProperties.Journal reliability;
+    /** 最老一条还没写进数据库的记录是什么时候产生的（没有积压时为 null） */
+    private volatile LocalDateTime backlogSince;
+    private volatile double diskUsedPercent;
+    private volatile long diskCheckedAt;
+    private volatile String blockedReason;
     private final Timer appendTimer;
     private final Counter appendFailures;
     private final Counter databaseFallbacks;
@@ -78,6 +84,8 @@ public class UsageLogWriter {
     private final Counter lostMicros;
     private final Counter notDurable;
     private final Counter badLines;
+    private final Counter corruptLines;
+    private final Counter corruptCheckpoints;
 
     /** 计费请求是否暂停：某条计费记录日志和数据库都存不进去时暂停，到 probeAt 再探测一次 */
     private volatile boolean meteredPaused;
@@ -88,11 +96,25 @@ public class UsageLogWriter {
     volatile Runnable afterDatabaseWrite = () -> {
     };
 
+    /** 账单入库后、不需要对账的那些（key → 请求 ID）：它们在 Redis 里的"已结算"标记可以删了 */
+    private volatile java.util.function.Consumer<java.util.Map<Long, List<String>>> onSettledInDatabase = ids -> {
+    };
+
+    public void onSettledInDatabase(java.util.function.Consumer<java.util.Map<Long, List<String>>> callback) {
+        this.onSettledInDatabase = callback;
+    }
+
     /** 记录存在了哪里 */
     public enum Stored { JOURNAL, DATABASE, LOST }
 
-    /** @param position 日志里的累计位置（只对 JOURNAL 有意义），用来等它落盘 */
-    public record Ticket(Stored stored, long position) {
+    /**
+     * @param position 日志里的累计位置（只对 JOURNAL 有意义），用来等它落盘
+     * @param durable  已经确认落盘（写进数据库的也算）。STRICT 模式下没确认落盘的记录不在 Redis 结算
+     */
+    public record Ticket(Stored stored, long position, boolean durable) {
+        public Ticket(Stored stored, long position) {
+            this(stored, position, stored == Stored.DATABASE);
+        }
     }
 
     /** 故障注入用：模拟进程在某一步被强杀 */
@@ -114,9 +136,10 @@ public class UsageLogWriter {
 
     /**
      * @param records 这一批要写库的记录（redis_pending 已经按结算结果定好）
-     * @param settledEarlier 结算成功、但记录在之前的批次里已经按待对账写库的请求：写库时顺便清掉标记
+     * @param settledEarlier 结算成功、但记录在之前的批次里已经按待对账写库的请求（→ 扣在哪个版本上）：写库时顺便清掉标记
      */
-    private record Batch(List<UsageRecord> records, java.util.Set<String> settledEarlier, Position end) {
+    private record Batch(List<UsageRecord> records, java.util.Map<String, Long> settledEarlier, Position end,
+                         LocalDateTime oldest) {
     }
 
     @Autowired
@@ -127,7 +150,7 @@ public class UsageLogWriter {
                 properties.quota().usageJournalFsyncInterval(),
                 properties.quota().usageBatchSize(), properties.quota().usageFlushInterval(),
                 Path.of(properties.quota().usageLegacySpillDir()), properties.quota().usageSettleGrace(),
-                properties.quota().billingProbeInterval());
+                properties.quota().billingProbeInterval(), properties.journal());
     }
 
     UsageLogWriter(UsageLogRepository repository, JsonMapper json, MeterRegistry meters, Path journalDir,
@@ -139,6 +162,15 @@ public class UsageLogWriter {
     UsageLogWriter(UsageLogRepository repository, JsonMapper json, MeterRegistry meters, Path journalDir,
                    long segmentBytes, Duration fsyncInterval, int batchSize, Duration idlePoll, Path legacySpillDir,
                    Duration settleGrace, Duration probeInterval) {
+        this(repository, json, meters, journalDir, segmentBytes, fsyncInterval, batchSize, idlePoll, legacySpillDir,
+                settleGrace, probeInterval, com.sean.llm_gateway.config.GatewayProperties.Journal.DEFAULT);
+    }
+
+    UsageLogWriter(UsageLogRepository repository, JsonMapper json, MeterRegistry meters, Path journalDir,
+                   long segmentBytes, Duration fsyncInterval, int batchSize, Duration idlePoll, Path legacySpillDir,
+                   Duration settleGrace, Duration probeInterval,
+                   com.sean.llm_gateway.config.GatewayProperties.Journal reliability) {
+        this.reliability = reliability;
         this.settleGrace = settleGrace;
         this.probeInterval = probeInterval;
         this.repository = repository;
@@ -148,7 +180,6 @@ public class UsageLogWriter {
         this.legacySpillDir = legacySpillDir;
         this.batchSize = batchSize;
         this.idlePoll = idlePoll;
-        this.position = loadCheckpoint();
         // 追加耗时就是这套方案加在每个请求上的成本，要能看到 p99
         this.appendTimer = Timer.builder("gateway.usage.journal.append")
                 .description("Time a request thread spends appending its usage record to the local journal")
@@ -162,8 +193,17 @@ public class UsageLogWriter {
         this.lostMicros = Counter.builder("gateway.usage.lost.micros").register(meters);
         this.notDurable = Counter.builder("gateway.usage.journal.not.durable")
                 .description("Records settled before fsync confirmed them (fsync slower than the wait)").register(meters);
-        Gauge.builder("gateway.billing.accepting", this, w -> w.meteredPaused ? 0 : 1).register(meters);
+        Gauge.builder("gateway.billing.accepting", this, w -> w.blockReason() == null ? 1 : 0).register(meters);
+        // 最老一条还没写进数据库的记录等了多久：数据库挂了就涨。超过 maxBacklogAge（STRICT）暂停计费请求
+        Gauge.builder("gateway.usage.journal.backlog.age.seconds", this, UsageLogWriter::backlogAgeSeconds)
+                .register(meters);
+        Gauge.builder("gateway.usage.journal.disk.used.percent", this, UsageLogWriter::diskUsedPercent)
+                .register(meters);
         this.badLines = Counter.builder("gateway.usage.journal.bad.lines").register(meters);
+        // 校验和对不上的行：磁盘或文件系统损坏。大于 0 要告警，挪到一边的行需要人工核对
+        this.corruptLines = Counter.builder("gateway.usage.journal.corrupt.lines").register(meters);
+        this.corruptCheckpoints = Counter.builder("gateway.usage.journal.corrupt.checkpoints").register(meters);
+        this.position = loadCheckpoint();
         // 积压的字节数：数据库挂了它就涨，恢复后应该降回 0
         Gauge.builder("gateway.usage.journal.lag.bytes", this, UsageLogWriter::lagBytes).register(meters);
     }
@@ -222,14 +262,24 @@ public class UsageLogWriter {
      * 结算之前调用：等记录刷到磁盘。这样 Redis 扣了钱，就一定有落了盘的账单（断电也不丢）。
      * fsync 失败：同一条记录同步写库（按 request_id 幂等，日志里那份之后再写也不会重复）。
      */
+    public Ticket makeDurable(Ticket ticket, UsageRecord record) {
+        return makeDurable(ticket, record, reliability.flushTimeout());
+    }
+
+    /** STRICT：没确认落盘的记录不在 Redis 结算（交给对账）；BEST_EFFORT：照常结算，只计数 */
+    public boolean strict() {
+        return reliability.durability() == com.sean.llm_gateway.config.GatewayProperties.Journal.Durability.STRICT;
+    }
+
     public Ticket makeDurable(Ticket ticket, UsageRecord record, Duration timeout) {
         if (ticket.stored() != Stored.JOURNAL) {
             return ticket;
         }
         try {
-            if (!journal.awaitDurable(ticket.position(), timeout)) {
-                notDurable.increment(); // 内容在页缓存里，进程崩溃不丢；只是断电时可能丢
+            if (journal.awaitDurable(ticket.position(), timeout)) {
+                return new Ticket(Stored.JOURNAL, ticket.position(), true);
             }
+            notDurable.increment(); // 内容在页缓存里，进程崩溃不丢；只是断电时可能丢
             return ticket;
         } catch (RuntimeException e) {
             log.error("fsync failed for usage record {}, writing it to the database directly: {}",
@@ -243,18 +293,24 @@ public class UsageLogWriter {
      * 对账任务看到 Redis 里的"已结算"标记就跳过，结果一样对，只是多一次对账。
      */
     public void settlementResult(Ticket ticket, String requestId, boolean ok) {
+        settlementResult(ticket, requestId, ok, null);
+    }
+
+    /** @param version 费用扣在哪个版本的 Redis 余额上（ok 为 true 时） */
+    public void settlementResult(Ticket ticket, String requestId, boolean ok, Long version) {
         switch (ticket.stored()) {
             case JOURNAL -> {
                 try {
-                    journal.append(("{\"ack\":\"" + requestId + "\",\"ok\":" + ok + "}").getBytes(StandardCharsets.UTF_8));
+                    journal.append(("{\"ack\":\"" + requestId + "\",\"ok\":" + ok
+                            + (version == null ? "" : ",\"v\":" + version) + "}").getBytes(StandardCharsets.UTF_8));
                 } catch (RuntimeException e) {
                     log.warn("could not append the settlement result of {}: {}", requestId, e.getMessage());
                 }
             }
             case DATABASE -> {
-                if (ok) {
+                if (ok && version != null) {
                     try {
-                        repository.clearPending(List.of(requestId));
+                        repository.markSettled(requestId, version);
                     } catch (RuntimeException e) {
                         // 留着 redis_pending，对账任务会处理
                     }
@@ -270,6 +326,18 @@ public class UsageLogWriter {
      * 就恢复。探测只由一个请求线程做，其它请求直接按暂停处理。
      */
     public boolean acceptingMetered() {
+        String reason = blockReason();
+        if (!java.util.Objects.equals(reason, blockedReason)) {
+            if (reason == null) {
+                log.warn("accepting metered requests again");
+            } else {
+                log.error("pausing metered requests: {}", reason);
+            }
+            blockedReason = reason;
+        }
+        if (reason != null && !meteredPaused) {
+            return false;
+        }
         if (!meteredPaused) {
             return true;
         }
@@ -289,6 +357,65 @@ public class UsageLogWriter {
         }
     }
 
+    /**
+     * 为什么现在不能接计费请求（null 表示可以）。除了"账单哪里都存不进去"（{@link #pauseMetered}，要探测才恢复），
+     * STRICT 模式下还有两种持续性的条件，条件消失就自动恢复：
+     *   - 日志所在磁盘用到了临界值：再写下去日志会写不进去；
+     *   - 最老一条没写进数据库的记录等得太久：数据库长时间不可用。积压时间有上限，
+     *     Redis "已结算"标记的兜底过期时间（30 天）才一定比任何一条待入库记录活得久，对账的幂等才有保证。
+     */
+    String blockReason() {
+        if (meteredPaused) {
+            return "usage records cannot be stored anywhere";
+        }
+        if (!strict()) {
+            return null;
+        }
+        if (diskUsedPercent() >= reliability.diskCriticalThreshold()) {
+            return "journal disk is " + Math.round(diskUsedPercent()) + "% full";
+        }
+        if (backlogAgeSeconds() > reliability.maxBacklogAge().toSeconds()) {
+            return "oldest usage record waiting for the database is " + Math.round(backlogAgeSeconds()) + "s old";
+        }
+        return null;
+    }
+
+    double backlogAgeSeconds() {
+        LocalDateTime since = backlogSince;
+        return since == null ? 0 : Math.max(0, Duration.between(since, LocalDateTime.now()).toMillis() / 1000.0);
+    }
+
+    /** 日志所在文件系统用了百分之多少；最多 5 秒查一次 */
+    double diskUsedPercent() {
+        long now = System.nanoTime();
+        if (now - diskCheckedAt > 5_000_000_000L || diskCheckedAt == 0) {
+            try {
+                java.nio.file.FileStore store = Files.getFileStore(journal.dir());
+                long total = store.getTotalSpace();
+                double used = total == 0 ? 0 : 100.0 * (total - store.getUsableSpace()) / total;
+                if (used >= reliability.diskWarningThreshold() && diskUsedPercent < reliability.diskWarningThreshold()) {
+                    log.warn("usage journal disk is {}% full (warning at {}%, metered requests pause at {}%)",
+                            Math.round(used), reliability.diskWarningThreshold(), reliability.diskCriticalThreshold());
+                }
+                diskUsedPercent = used;
+            } catch (IOException e) {
+                log.warn("could not read the free space of the journal disk: {}", e.getMessage());
+            }
+            diskCheckedAt = now;
+        }
+        return diskUsedPercent;
+    }
+
+    /** 测试用：把磁盘用量和积压时间设成指定值 */
+    void simulateForTest(double diskUsed, LocalDateTime backlog) {
+        diskUsedPercent = diskUsed;
+        diskCheckedAt = Long.MAX_VALUE / 2;
+        backlogSince = backlog;
+        backlogFrozenForTest = backlog != null;
+    }
+
+    private volatile boolean backlogFrozenForTest;
+
     private void pauseMetered() {
         if (!meteredPaused) {
             log.error("pausing metered requests: usage records cannot be stored anywhere");
@@ -302,6 +429,9 @@ public class UsageLogWriter {
         while (true) {
             try {
                 Batch batch = read(position);
+                if (!backlogFrozenForTest) {
+                    backlogSince = batch.oldest();
+                }
                 if (batch.records().isEmpty() && batch.settledEarlier().isEmpty()) {
                     if (!batch.end().equals(position)) {
                         advance(batch.end()); // 跳过了坏行、或读完了一个旧段
@@ -314,7 +444,8 @@ public class UsageLogWriter {
                     continue;
                 }
                 try {
-                    repository.saveBatch(batch.records(), batch.settledEarlier());
+                    UsageLogRepository.Saved saved = repository.saveBatch(batch.records(), batch.settledEarlier());
+                    onSettledInDatabase.accept(saved.settledNow());
                 } catch (RuntimeException e) {
                     // 数据库不可用：记录还在日志里，什么都不会丢，等一会儿从同一个位置重试
                     log.warn("failed to write {} usage records, retrying in {}ms ({} bytes waiting in the journal): {}",
@@ -365,7 +496,7 @@ public class UsageLogWriter {
     }
 
     /** 日志里的一行：一条用量记录，或者一条结算结果。start 是这一行开头的位置，截断批次时用 */
-    private record Line(UsageRecord record, String ackId, boolean ackOk, Position start) {
+    private record Line(UsageRecord record, String ackId, boolean ackOk, Long ackVersion, Position start) {
     }
 
     /**
@@ -419,12 +550,15 @@ public class UsageLogWriter {
                         continue;
                     }
                     Position at = new Position(seq, offset + lineStart);
-                    boolean ack = startsWith(bytes, lineStart, i - lineStart, ACK_PREFIX);
+                    UsageJournal.Payload payload = UsageJournal.unframe(bytes, lineStart, i - lineStart);
+                    boolean ack = payload.valid() && startsWith(bytes, payload.start(), payload.length(), ACK_PREFIX);
                     if (!ack && recordCount >= batchSize) {
                         offset += lineStart;
                         break outer; // 这一批记录满了；后面紧跟的结果行已经一起读了
                     }
-                    Line line = parse(bytes, lineStart, i - lineStart, at, ack);
+                    Line line = i == lineStart ? null : payload.valid()
+                            ? parse(bytes, payload.start(), payload.length(), at, ack)
+                            : setAside(bytes, lineStart, i - lineStart, at, corruptLines, "checksum mismatch");
                     if (line != null) {
                         lines.add(line);
                         if (line.record() != null) {
@@ -446,12 +580,21 @@ public class UsageLogWriter {
         return settle(lines, new Position(seq, offset));
     }
 
+    private static LocalDateTime oldestOf(List<Line> lines) {
+        for (Line line : lines) {
+            if (line.record() != null) {
+                return line.record().createdAt();
+            }
+        }
+        return null;
+    }
+
     /** 按结算结果定 redis_pending；需要的话把批次截断在第一条还在等结果的新记录前面。 */
     private Batch settle(List<Line> lines, Position end) {
-        java.util.Map<String, Boolean> results = new java.util.HashMap<>();
+        java.util.Map<String, Line> results = new java.util.HashMap<>();
         for (Line line : lines) {
             if (line.ackId() != null) {
-                results.putIfAbsent(line.ackId(), line.ackOk()); // 只有第一个结果算数（正常也只有一个）
+                results.putIfAbsent(line.ackId(), line); // 只有第一个结果算数（正常也只有一个）
             }
         }
         LocalDateTime youngest = LocalDateTime.now().minus(settleGrace);
@@ -463,24 +606,25 @@ public class UsageLogWriter {
                 continue;
             }
             if (record.awaitSettle()) {
-                Boolean ok = results.get(record.requestId());
-                if (ok == null && record.createdAt().isAfter(youngest)) {
+                Line result = results.get(record.requestId());
+                if (result == null && record.createdAt().isAfter(youngest)) {
                     end = line.start(); // 结果多半马上就到：这一批到此为止
                     break;
                 }
-                record = record.settled(ok == null || !ok);
+                boolean ok = result != null && result.ackOk() && result.ackVersion() != null;
+                record = record.settled(!ok, ok ? result.ackVersion() : null);
             }
             records.add(record);
             inBatch.add(record.requestId());
         }
-        java.util.Set<String> settledEarlier = new java.util.HashSet<>();
+        java.util.Map<String, Long> settledEarlier = new java.util.HashMap<>();
         for (Line line : lines) {
-            if (line.ackId() != null && line.ackOk() && !inBatch.contains(line.ackId())
+            if (line.ackId() != null && line.ackOk() && line.ackVersion() != null && !inBatch.contains(line.ackId())
                     && !isAfter(line.start(), end)) {
-                settledEarlier.add(line.ackId());
+                settledEarlier.put(line.ackId(), line.ackVersion());
             }
         }
-        return new Batch(records, settledEarlier, end);
+        return new Batch(records, settledEarlier, end, oldestOf(lines));
     }
 
     private static boolean isAfter(Position a, Position b) {
@@ -499,7 +643,7 @@ public class UsageLogWriter {
         return true;
     }
 
-    private record Ack(String ack, boolean ok) {
+    private record Ack(String ack, boolean ok, Long v) {
     }
 
     private Line parse(byte[] bytes, int start, int length, Position at, boolean ack) {
@@ -509,23 +653,27 @@ public class UsageLogWriter {
         try {
             if (ack) {
                 Ack parsed = json.readValue(bytes, start, length, Ack.class);
-                return new Line(null, parsed.ack(), parsed.ok(), at);
+                return new Line(null, parsed.ack(), parsed.ok(), parsed.v(), at);
             }
-            return new Line(json.readValue(bytes, start, length, UsageRecord.class), null, false, at);
+            return new Line(json.readValue(bytes, start, length, UsageRecord.class), null, false, null, at);
         } catch (RuntimeException e) {
-            // 坏行不能卡住后面所有记录：原样存到一边留给人工处理，继续往下读
-            badLines.increment();
-            log.error("unreadable usage record at journal segment {} offset {}, moved to bad-lines.jsonl",
-                    at.seq(), at.offset(), e);
-            try {
-                Files.write(journal.dir().resolve("bad-lines.jsonl"),
-                        (new String(bytes, start, length, StandardCharsets.UTF_8) + "\n").getBytes(StandardCharsets.UTF_8),
-                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-            } catch (IOException io) {
-                log.error("could not save the unreadable line either", io);
-            }
-            return null;
+            return setAside(bytes, start, length, at, badLines, e.getMessage());
         }
+    }
+
+    /** 坏行不能卡住后面所有记录：原样存到一边留给人工处理，继续往下读 */
+    private Line setAside(byte[] bytes, int start, int length, Position at, Counter counter, String why) {
+        counter.increment();
+        log.error("unusable line at journal segment {} offset {} ({}), moved to bad-lines.jsonl",
+                at.seq(), at.offset(), why);
+        try {
+            Files.write(journal.dir().resolve("bad-lines.jsonl"),
+                    (new String(bytes, start, length, StandardCharsets.UTF_8) + "\n").getBytes(StandardCharsets.UTF_8),
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (IOException io) {
+            log.error("could not save the unusable line either", io);
+        }
+        return null;
     }
 
     private Long nextSegment(long seq) throws IOException {
@@ -537,14 +685,32 @@ public class UsageLogWriter {
         return null;
     }
 
+    /**
+     * 检查点损坏（内容不是"段号 偏移"、指向的段比现存最老的段还旧、偏移是负数）：不猜，从现存最老的段开头重放。
+     * 重放到的记录如果已经写过库，按 request_id 跳过；所以检查点坏了只多花一点时间，不会丢账、不会重复记账。
+     */
     private Position loadCheckpoint() {
         try {
-            if (Files.exists(checkpointFile)) {
-                String[] parts = Files.readString(checkpointFile).trim().split(" ");
-                return new Position(Long.parseLong(parts[0]), Long.parseLong(parts[1]));
-            }
             List<Long> segments = UsageJournal.segments(journal.dir());
-            return new Position(segments.isEmpty() ? journal.activeSeq() : segments.getFirst(), 0);
+            Position oldest = new Position(segments.isEmpty() ? journal.activeSeq() : segments.getFirst(), 0);
+            if (!Files.exists(checkpointFile)) {
+                return oldest;
+            }
+            String content = Files.readString(checkpointFile, StandardCharsets.UTF_8).trim();
+            try {
+                String[] parts = content.split(" ");
+                Position saved = new Position(Long.parseLong(parts[0]), Long.parseLong(parts[1]));
+                if (parts.length != 2 || saved.offset() < 0 || saved.seq() < oldest.seq()) {
+                    throw new IllegalArgumentException("out of range");
+                }
+                return saved;
+            } catch (RuntimeException e) {
+                corruptCheckpoints.increment();
+                log.error("usage journal checkpoint '{}' is unusable ({}), replaying from the oldest segment {}; "
+                        + "records already in the database are skipped by request_id", content, e.getMessage(),
+                        oldest.seq());
+                return oldest;
+            }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

@@ -24,9 +24,10 @@ spring:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
-      # Redis 慢了就降级去查 MySQL，不能让一个缓存拖住所有请求
-      timeout: 200ms
-      connect-timeout: 1s
+      # 连接建立后的握手用这个超时（机器刚启动、CPU 被占满时握手可能超过 200ms，太短会让实例起不来）。
+      # 每条命令的超时单独由 gateway.redis.command-timeout 限定（见 RedisTimeoutConfig）
+      timeout: 2s
+      connect-timeout: 2s
 
 # 监控：/actuator/prometheus 给 Prometheus 抓取。生产环境要限制只有内网能访问
 management:
@@ -54,6 +55,27 @@ management:
         enabled: false
 
 gateway:
+  # Redis 每条命令的超时：慢了就降级（见 spring.data.redis.timeout 的说明）
+  redis:
+    command-timeout: 200ms
+
+  # 本地日志的可靠性（见 docs/billing.md）
+  journal:
+    durability: STRICT          # STRICT：没确认落盘就不在 Redis 扣钱；磁盘快满、积压太久时暂停计费请求。BEST_EFFORT：只告警
+    flush-timeout: 1s           # 结算前等 fsync 最多多久
+    disk-warning-threshold: 80  # 日志磁盘用到 80% 告警
+    disk-critical-threshold: 95 # 用到 95%（STRICT）暂停计费请求
+    max-backlog-age: 1h         # 最老一条没写进数据库的记录等了超过这么久（STRICT）暂停计费请求；必须远小于"已结算"标记的 30 天
+
+  # Redis 不可用时的限流（见 docs/degradation.md）。每个 key 可以单独设：PUT /admin/keys/{id}/degradation
+  degradation:
+    mode: LOCAL_FALLBACK        # FAIL_OPEN 直接放行 / LOCAL_FALLBACK 本地保守限额 + 应急预算 / FAIL_CLOSED 直接拒绝
+    local-share: 0.5            # 降级期间整个集群最多放行 key 正常限额的 50%，按存活实例数分给每个实例
+    local-rpm-limit: 60         # 没设 RPM 上限的 key，降级期间整个集群每分钟最多放行多少
+    max-degraded-duration: 30s  # 超过这么久算长时间故障：计费 key 的请求暂停
+    emergency-budget: 100000    # 降级期间每个 key 整个集群最多花 0.1 美元（微美元，按预估费用），按实例数分
+    assumed-instances: 3        # 从没连上过 Redis、不知道有几个实例时按这么多算
+
   # 管理接口（创建/禁用 key）的口令。不设置就关闭管理接口
   admin-token: ${GATEWAY_ADMIN_TOKEN:}
 

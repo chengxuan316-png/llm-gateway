@@ -33,6 +33,7 @@ import com.sean.llm_gateway.quota.UsageLogRepository;
  *   GET  /admin/keys/{id}/usage       累计用量和最近的请求
  *   GET  /admin/keys/{id}/repeats     完全相同的请求占多少
  *   GET  /admin/keys/{id}/estimate-accuracy  token 估算误差（影子估算）
+ *   PUT  /admin/keys/{id}/degradation  Redis 不可用时的限流策略
  */
 @RestController
 @RequestMapping("/admin/keys")
@@ -155,6 +156,26 @@ public class AdminKeyController {
                     "repeatRate", requests == 0 ? 0.0 : Math.round(1000.0 * repeats / requests) / 1000.0);
         }).toList();
         return ResponseEntity.ok(Map.of("hours", hours, "windowMinutes", windowMinutes, "clients", clients));
+    }
+
+    public record DegradationRequest(String mode) {
+    }
+
+    /** Redis 不可用时这个 key 的限流策略；mode 为 null 恢复全局默认 */
+    @PutMapping("/{id}/degradation")
+    public ResponseEntity<?> degradation(@PathVariable long id, @RequestBody DegradationRequest request) {
+        String mode = request.mode();
+        if (mode != null) {
+            try {
+                com.sean.llm_gateway.config.GatewayProperties.Degradation.Mode.valueOf(mode);
+            } catch (IllegalArgumentException e) {
+                return badRequest("mode must be FAIL_OPEN, LOCAL_FALLBACK, FAIL_CLOSED or null");
+            }
+        }
+        if (!apiKeyService.setDegradationMode(id, mode)) {
+            return notFound(id);
+        }
+        return ResponseEntity.ok(Map.of("id", id, "degradationMode", mode == null ? "default" : mode));
     }
 
     /**

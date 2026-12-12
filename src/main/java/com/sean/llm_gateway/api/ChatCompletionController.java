@@ -107,7 +107,8 @@ public class ChatCompletionController {
     /** 一次请求的结局，写进日志和用量表，后面接监控时会变成指标的标签。 */
     enum Outcome {
         OK, BAD_REQUEST, RATE_LIMITED, UPSTREAM_ERROR_STATUS, UPSTREAM_UNAVAILABLE, UPSTREAM_TIMEOUT,
-        UPSTREAM_BROKEN, UPSTREAM_STALLED, CLIENT_ABORT, INTERNAL_ERROR, BILLING_UNAVAILABLE;
+        UPSTREAM_BROKEN, UPSTREAM_STALLED, CLIENT_ABORT, INTERNAL_ERROR, BILLING_UNAVAILABLE,
+        QUOTA_UNAVAILABLE;
 
         /** 上游是否可能已经产生了输出（需要计费） */
         boolean upstreamMayHaveGenerated() {
@@ -207,7 +208,8 @@ public class ChatCompletionController {
             }
             if (decision instanceof QuotaService.Rejected rejected) {
                 writeRejection(response, rejected);
-                finish(stats.end(Outcome.RATE_LIMITED, 429));
+                finish(rejected.reason() == QuotaService.Reason.UNAVAILABLE
+                        ? stats.end(Outcome.QUOTA_UNAVAILABLE, 503) : stats.end(Outcome.RATE_LIMITED, 429));
                 return;
             }
             stats.admission = (QuotaService.Allowed) decision;
@@ -613,6 +615,13 @@ public class ChatCompletionController {
                 response.setHeader("x-ratelimit-reset-" + unit, seconds + "s");
                 writeError(response, 429, unit, "Rate limit reached for " + unit + " per minute. Limit: "
                         + rejected.limit() + ". Retry in " + seconds + "s.", "rate_limit_exceeded");
+            }
+            case UNAVAILABLE -> {
+                // Redis 不可用、按降级策略拒绝：不是客户端超额，是网关暂时不能保证不超额。503 + 很短的 Retry-After
+                response.setHeader("Retry-After", String.valueOf(Math.max(1, rejected.retryAfterMs() / 1000)));
+                writeError(response, 503, "quota_unavailable",
+                        "Rate limiting is temporarily unavailable, so requests for this key are paused. Retry shortly.",
+                        "quota_unavailable");
             }
             case BALANCE -> writeError(response, 429, "insufficient_quota",
                     "You exceeded your current quota. Remaining balance: $"

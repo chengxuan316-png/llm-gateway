@@ -24,6 +24,7 @@ import com.sean.llm_gateway.resilience.RedisGuard;
  *
  * 用 spy 让 RedisGuard 在"故障期间"抛连接异常，和真实断连时网关看到的一样；Redis 里的数据原样保留。
  * 覆盖四种请求：故障前准入、故障中结算的；故障中准入的；恢复后的；对账时还在进行中的。
+ * 还有对账本身的重放：Redis 补上了、清标记的数据库事务却没提交，下一轮重放不会再扣一次。
  */
 class BalanceReconciliationTests extends GatewayTestSupport {
 
@@ -34,6 +35,12 @@ class BalanceReconciliationTests extends GatewayTestSupport {
 
     @Autowired
     BalanceReconciler reconciler;
+
+    @Autowired
+    com.sean.llm_gateway.quota.UsageLogRepository usageLogs;
+
+    @Autowired
+    com.sean.llm_gateway.quota.QuotaService quota;
 
     @Autowired
     StringRedisTemplate redis;
@@ -71,6 +78,13 @@ class BalanceReconciliationTests extends GatewayTestSupport {
         awaitReservations(key.id(), 1);
         awaitRows(key.id(), 3);
         assertThat(pending(key.id())).isEqualTo(2); // 故障前准入的 + 故障中准入的
+        // 第一次对账：Redis 里补上了，但清标记的数据库事务没提交（比如数据库这时断了）。标记留着，下一轮会重放
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> usageLogs.claimPending(500, batch -> {
+            batch.forEach(row -> quota.reconcile(row.keyId(), row.requestId(), row.costMicros()));
+            throw new org.springframework.dao.DataAccessResourceFailureException("commit failed");
+        })).isInstanceOf(org.springframework.dao.DataAccessException.class);
+        assertThat(pending(key.id())).isEqualTo(2);
+        // 重放：Redis 里的"已结算"标记还在（只在提交之后才删），不会再扣一次
         reconciler.reconcileOnce();
         assertThat(pending(key.id())).isZero();
 
@@ -82,8 +96,7 @@ class BalanceReconciliationTests extends GatewayTestSupport {
         assertThat(databaseBalance(key.id())).isEqualTo(START - spent);
         assertThat(redisBalance(key.id())).isEqualTo(START - spent);
 
-        // 5. 重复对账：什么都不变
-        jdbc.update("UPDATE usage_logs SET redis_pending = TRUE WHERE key_id = ?", key.id()); // 假装标记没清掉
+        // 5. 再对账一次：什么都不变
         reconciler.reconcileOnce();
         assertThat(redisBalance(key.id())).isEqualTo(START - spent);
         assertThat(databaseBalance(key.id())).isEqualTo(START - spent);

@@ -27,8 +27,8 @@ public class UsageLogRepository {
             INSERT INTO usage_logs (request_id, key_id, model, provider, stream, status, outcome,
                                     prompt_tokens, completion_tokens, usage_estimated, cost_micros,
                                     ttft_ms, latency_ms, created_at, redis_pending, attempts, client, request_hash,
-                                    estimator, est_prompt_tokens, est_completion_tokens, output_chunks)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""";
+                                    estimator, est_prompt_tokens, est_completion_tokens, output_chunks, redis_version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""";
 
     private static final String DEDUCT = """
             UPDATE api_keys SET balance_micros = balance_micros - ? WHERE id = ? AND balance_micros IS NOT NULL""";
@@ -54,27 +54,47 @@ public class UsageLogRepository {
      * @return 这次真正新写入的条数（已经存在而被跳过的不算）
      */
     public int saveBatch(List<UsageRecord> batch) {
-        return saveBatch(batch, Set.of());
+        return saveBatch(batch, Map.of()).inserted();
     }
 
     /**
-     * @param settledEarlier 之前已经按待对账写进库、后来确认 Redis 结算成功的请求：在同一个事务里清掉它们的标记
+     * @param inserted     这次真正新写入的条数（已经存在而被跳过的不算）
+     * @param settledNow   写进库时不需要对账的计费账单（费用已经扣在当前版本的 Redis 余额上）：它们的"已结算"标记可以删了
      */
-    public int saveBatch(List<UsageRecord> batch, Set<String> settledEarlier) {
+    public record Saved(int inserted, Map<Long, List<String>> settledNow) {
+        static final Saved NOTHING = new Saved(0, Map.of());
+    }
+
+    /**
+     * @param settledEarlier 之前已经按待对账写进库、后来才收到结算结果的请求（请求 ID → 费用扣在哪个版本上）：
+     *                       在同一个事务里清掉标记，前提是这个版本仍是 key 的当前版本（见 {@link #markSettled}）
+     */
+    public Saved saveBatch(List<UsageRecord> batch, Map<String, Long> settledEarlier) {
         if (batch.isEmpty()) {
-            if (!settledEarlier.isEmpty()) {
-                clearPending(settledEarlier);
-            }
-            return 0;
+            settledEarlier.forEach(this::markSettled);
+            return Saved.NOTHING;
         }
-        Integer inserted = transaction.execute(status -> {
-            if (!settledEarlier.isEmpty()) {
-                clearPending(settledEarlier);
-            }
+        Saved saved = transaction.execute(status -> {
             Set<String> existing = existingRequestIds(batch);
             List<UsageRecord> fresh = batch.stream().filter(r -> !existing.contains(r.requestId())).toList();
+            // 锁住这一批涉及的计费 key（按 id 排序加锁，多个写库线程之间不会死锁），读出它们当前的余额版本。
+            // 费用扣在旧版本上的账单：那份 Redis 余额已经被重建，重建用的快照里没有这条账单（它现在才入库），
+            // 所以要标成待对账，扣在新版本上。
+            // 加锁顺序和重建余额一样：先 api_keys 的行，再 usage_logs 的行。反过来（先更新账单行再锁 key）会和重建死锁
+            Map<Long, Long> versions = lockKeyVersions(fresh);
+            settledEarlier.forEach(this::markSettled);
             if (fresh.isEmpty()) {
-                return 0;
+                return Saved.NOTHING;
+            }
+            Map<Long, List<String>> settledNow = new java.util.HashMap<>();
+            Map<String, Boolean> pending = new java.util.HashMap<>();
+            for (UsageRecord r : fresh) {
+                boolean p = r.metered() && (r.redisPending()
+                        || (r.redisVersion() != null && r.redisVersion() < versions.getOrDefault(r.keyId(), 0L)));
+                if (r.metered() && !p) {
+                    settledNow.computeIfAbsent(r.keyId(), k -> new ArrayList<>()).add(r.requestId());
+                }
+                pending.put(r.requestId(), p);
             }
             jdbc.batchUpdate(INSERT, fresh, fresh.size(), (ps, r) -> {
                 ps.setString(1, r.requestId());
@@ -96,7 +116,7 @@ public class UsageLogRepository {
                 ps.setInt(13, r.latencyMs());
                 ps.setTimestamp(14, Timestamp.valueOf(r.createdAt()));
                 // 不计费的 key 没有余额可对，不用等对账
-                ps.setBoolean(15, r.redisPending() && r.metered());
+                ps.setBoolean(15, pending.get(r.requestId()));
                 ps.setInt(16, Math.max(1, r.attempts()));
                 ps.setString(17, r.client());
                 ps.setString(18, r.requestHash());
@@ -104,14 +124,170 @@ public class UsageLogRepository {
                 setNullableInt(ps, 20, r.estPromptTokens());
                 setNullableInt(ps, 21, r.estCompletionTokens());
                 setNullableInt(ps, 22, r.outputChunks());
+                if (r.redisVersion() == null || pending.get(r.requestId())) {
+                    ps.setNull(23, Types.BIGINT); // 待对账的由对账补上，那时才有版本
+                } else {
+                    ps.setLong(23, r.redisVersion());
+                }
             });
             List<Object[]> deductions = deductions(fresh);
             if (!deductions.isEmpty()) {
                 jdbc.batchUpdate(DEDUCT, deductions);
             }
-            return fresh.size();
+            return new Saved(fresh.size(), settledNow);
         });
-        return inserted == null ? 0 : inserted;
+        return saved == null ? Saved.NOTHING : saved;
+    }
+
+    /** 锁住这些账单涉及的计费 key 的行，返回 key → 当前余额版本 */
+    private Map<Long, Long> lockKeyVersions(List<UsageRecord> records) {
+        List<Long> ids = records.stream().filter(UsageRecord::metered).map(UsageRecord::keyId).distinct().sorted()
+                .toList();
+        Map<Long, Long> versions = new java.util.HashMap<>();
+        if (ids.isEmpty()) {
+            return versions;
+        }
+        String placeholders = String.join(",", Collections.nCopies(ids.size(), "?"));
+        jdbc.query("SELECT id, balance_version FROM api_keys WHERE id IN (" + placeholders + ") ORDER BY id FOR UPDATE",
+                rs -> {
+                    versions.put(rs.getLong(1), rs.getLong(2));
+                }, ids.toArray());
+        return versions;
+    }
+
+    /**
+     * 一条已经按待对账入库的账单，后来收到了结算结果（费用扣在 version 版本上）：清掉待对账标记。
+     * 只在这个版本仍是 key 的当前版本时清：如果余额在这之后又重建过，而这条账单入库晚于重建，
+     * 新余额里没有它，还得靠对账扣在新版本上。
+     */
+    public void markSettled(String requestId, long version) {
+        // 读 key 的当前版本不加锁（加锁会和重建余额形成反序加锁、死锁）。不加锁也对：
+        //   - 账单入库之前余额就重建过：那次重建已经提交，这里一定读得到更新的版本，标记留着，交给对账；
+        //   - 入库之后、这里之前重建：重建的快照里有这条待对账的账单，已经把它标成"已扣在新版本上"，这里的 UPDATE 什么都不改；
+        //   - 这里之后才重建：快照里它已经不是待对账，数据库余额也包含它，新版本本来就算上了
+        Long current = jdbc.query("""
+                SELECT k.balance_version FROM usage_logs u JOIN api_keys k ON k.id = u.key_id
+                WHERE u.request_id = ?""", rs -> rs.next() ? rs.getLong(1) : null, requestId);
+        if (current == null || current > version) {
+            return;
+        }
+        jdbc.update("UPDATE usage_logs SET redis_pending = FALSE, redis_version = ? WHERE request_id = ? AND redis_pending",
+                version, requestId);
+    }
+
+    // ------------------------------------------------------------ 余额重建
+
+    /** 重建 Redis 余额用的数据库快照：余额、新分配的版本、快照里还标着待对账的账单 */
+    public record ReloadSnapshot(long balanceMicros, long version, List<String> pendingRequestIds) {
+    }
+
+    /** 写 Redis 的结果：写入了；已经有人写了（回滚）；Redis 里的版本更新，要从 minVersion 起重新分配 */
+    public record Reload(int outcome, long minVersion) {
+        public static final Reload LOADED = new Reload(1, 0);
+        public static final Reload ALREADY_LOADED = new Reload(0, 0);
+
+        public static Reload retryFrom(long minVersion) {
+            return new Reload(-1, minVersion);
+        }
+    }
+
+    /** Redis 已经写了新余额，数据库事务却没能提交：调用方要把 Redis 里的余额删掉 */
+    public static final class CommitFailedAfterLoad extends RuntimeException {
+        CommitFailedAfterLoad(Throwable cause) {
+            super("balance loaded into Redis but the transaction did not commit", cause);
+        }
+    }
+
+    /**
+     * 在一个事务里重建 Redis 余额：锁住 api_keys 这一行，读余额和待对账的账单，版本加一，
+     * 调用 loader 写 Redis（持有行锁期间），写成功才提交并清掉快照里账单的待对账标记。
+     *
+     * @return false 表示这个 key 不计费（余额为 NULL）
+     */
+    public boolean reloadBalance(long keyId, java.util.function.Function<ReloadSnapshot, Reload> loader) {
+        try {
+            return reloadBalanceOnce(keyId, loader);
+        } catch (org.springframework.dao.PessimisticLockingFailureException e) {
+            // 死锁或锁等待超时：事务已经整个回滚（Redis 没写，或者 CommitFailedAfterLoad 已经交给调用方处理），重试一次
+            return reloadBalanceOnce(keyId, loader);
+        }
+    }
+
+    private boolean reloadBalanceOnce(long keyId, java.util.function.Function<ReloadSnapshot, Reload> loader) {
+        boolean[] loaded = {false};
+        try {
+            Boolean metered = transaction.execute(status -> {
+                List<long[]> row = jdbc.query(
+                        "SELECT balance_micros, balance_version, balance_micros IS NULL FROM api_keys WHERE id = ? FOR UPDATE",
+                        (rs, i) -> new long[] {rs.getLong(1), rs.getLong(2), rs.getBoolean(3) ? 1 : 0}, keyId);
+                if (row.isEmpty() || row.get(0)[2] == 1) {
+                    return false;
+                }
+                long balance = row.get(0)[0];
+                long version = row.get(0)[1] + 1;
+                List<Object[]> pendingRows = jdbc.query(
+                        "SELECT id, request_id FROM usage_logs WHERE key_id = ? AND redis_pending = TRUE",
+                        (rs, i) -> new Object[] {rs.getLong(1), rs.getString(2)}, keyId);
+                List<String> pending = pendingRows.stream().map(r -> (String) r[1]).toList();
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    jdbc.update("UPDATE api_keys SET balance_version = ? WHERE id = ?", version, keyId);
+                    Reload result = loader.apply(new ReloadSnapshot(balance, version, pending));
+                    if (result.outcome() == 1) {
+                        // Redis 已经写了：从这里起任何失败（包括下面的 UPDATE 死锁）都要把 Redis 里这份余额删掉，
+                        // 否则 Redis 里会留着一份数据库没有记下版本的余额
+                        loaded[0] = true;
+                        if (!pendingRows.isEmpty()) {
+                            List<Object> args = new ArrayList<>();
+                            args.add(version);
+                            pendingRows.forEach(r -> args.add(r[0]));
+                            jdbc.update("UPDATE usage_logs SET redis_pending = FALSE, redis_version = ? WHERE id IN ("
+                                    + String.join(",", Collections.nCopies(pendingRows.size(), "?")) + ")",
+                                    args.toArray());
+                        }
+                        return true;
+                    }
+                    if (result.outcome() == 0) {
+                        status.setRollbackOnly(); // 别人已经重建了：不占用这个版本号
+                        return true;
+                    }
+                    version = Math.max(version + 1, result.minVersion());
+                }
+                status.setRollbackOnly();
+                return true;
+            });
+            return metered == null || metered;
+        } catch (RuntimeException e) {
+            if (loaded[0]) {
+                throw new CommitFailedAfterLoad(e);
+            }
+            throw e;
+        }
+    }
+
+    // ------------------------------------------------------------ 充值后的余额重置
+
+    /** 充值时记一笔待办：要删掉 Redis 里的旧余额。和加余额在同一条 UPDATE 里 */
+    public long topUp(long keyId, long amountMicros) {
+        jdbc.update("""
+                UPDATE api_keys SET balance_micros = COALESCE(balance_micros, 0) + ?,
+                                    balance_reset_seq = balance_reset_seq + 1
+                WHERE id = ?""", amountMicros, keyId);
+        return jdbc.queryForObject("SELECT balance_reset_seq FROM api_keys WHERE id = ?", Long.class, keyId);
+    }
+
+    /** Redis 旧余额已经删掉，待办做到了 seq（之后又有充值的话，那次的待办还在） */
+    public void balanceResetDone(long keyId, long seq) {
+        jdbc.update("UPDATE api_keys SET balance_reset_done = GREATEST(balance_reset_done, ?) WHERE id = ?", seq, keyId);
+    }
+
+    /** 还欠一次"删 Redis 旧余额"的 key：key id → 要做到的序号 */
+    public Map<Long, Long> pendingBalanceResets(int limit) {
+        Map<Long, Long> pending = new java.util.LinkedHashMap<>();
+        jdbc.query("SELECT id, balance_reset_seq FROM api_keys WHERE balance_reset_done < balance_reset_seq LIMIT ?",
+                rs -> {
+                    pending.put(rs.getLong(1), rs.getLong(2));
+                }, limit);
+        return pending;
     }
 
     private static void setNullableInt(java.sql.PreparedStatement ps, int index, Integer value)
@@ -179,7 +355,14 @@ public class UsageLogRepository {
                     WHERE redis_pending = TRUE ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED""",
                     (rs, i) -> new Pending(rs.getLong(1), rs.getString(2), rs.getLong(3), rs.getLong(4)), limit);
             ClaimResult<T> result = work.apply(batch);
-            clearPending(result.done());
+            // 按主键清：这些行的主键记录已经被上面的 FOR UPDATE 锁住，不用再加新锁。
+            // 按 request_id 清要先锁唯一索引上的记录，和重建余额（先锁 key 行、再按索引锁账单行）反序，会死锁
+            java.util.Set<String> done = new HashSet<>(result.done());
+            List<Long> ids = batch.stream().filter(p -> done.contains(p.requestId())).map(Pending::id).toList();
+            if (!ids.isEmpty()) {
+                jdbc.update("UPDATE usage_logs SET redis_pending = FALSE WHERE id IN ("
+                        + String.join(",", Collections.nCopies(ids.size(), "?")) + ")", ids.toArray());
+            }
             return result.value();
         });
     }

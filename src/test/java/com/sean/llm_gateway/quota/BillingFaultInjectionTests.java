@@ -75,6 +75,8 @@ class BillingFaultInjectionTests {
     JdbcTemplate jdbc;
     @Autowired
     TransactionTemplate transaction;
+    @Autowired
+    io.micrometer.core.instrument.MeterRegistry meters;
 
     @TempDir
     Path dir;
@@ -238,7 +240,7 @@ class BillingFaultInjectionTests {
     void aFailedRedisSettlementIsReconciledOnce() throws Exception {
         UsageLogWriter writer = start();
         QuotaService redisDown = spy(quota);
-        doReturn(false).when(redisDown).settle(any(), anyInt(), anyLong());
+        doReturn(QuotaService.FAILED).when(redisDown).settle(any(), anyInt(), anyLong(), anyLong());
         UsageSettlement.Result result = complete(writer, redisDown, admit(), true);
         assertThat(result.redisPending()).isTrue();
         recover(writer);
@@ -252,10 +254,224 @@ class BillingFaultInjectionTests {
         QuotaService timesOut = spy(quota);
         doAnswer(call -> {
             call.callRealMethod();
-            return false;
-        }).when(timesOut).settle(any(), anyInt(), anyLong());
+            return QuotaService.FAILED;
+        }).when(timesOut).settle(any(), anyInt(), anyLong(), anyLong());
         complete(writer, timesOut, admit(), true);
         recover(writer);
+        assertConsistent(1);
+    }
+
+    // ------------------------------------------------------------ 充值、余额重载和结算的先后顺序
+
+    @Test
+    void topUpThenSettleThenReloadWhileTheBillIsStillInTheJournal() throws Exception {
+        // 用户实测：1000，A 预扣 210，充值 500，A 实际 50，B 实际 50，应为 1400
+        UsageLogWriter writer = start();
+        QuotaService.Allowed a = admit();
+        apiKeyService.topUp(key.id(), 500);
+        repository.down = true;            // A 的账单还在本地日志里，没进 MySQL
+        complete(writer, quota, a, true);
+        QuotaService.Allowed b = admit();  // 余额不在 Redis 里：从 MySQL 重新加载，加载值里没有 A
+        complete(writer, quota, b, true);
+        repository.down = false;
+        recover(writer);
+        assertConsistentWithTopUps(2, 500);
+    }
+
+    @Test
+    void topUpThenSettleAndPersistThenReload() throws Exception {
+        UsageLogWriter writer = start();
+        QuotaService.Allowed a = admit();
+        apiKeyService.topUp(key.id(), 500);
+        complete(writer, quota, a, true);   // 余额不在 Redis 里：结算没扣，账单按待对账入库
+        await(() -> rows() == 1);
+        QuotaService.Allowed b = admit();   // 重建：快照里已经有 A
+        complete(writer, quota, b, true);
+        recover(writer);
+        assertConsistentWithTopUps(2, 500);
+    }
+
+    @Test
+    void topUpThenReloadThenSettle() throws Exception {
+        UsageLogWriter writer = start();
+        QuotaService.Allowed a = admit();   // 预扣在版本 1 的余额上
+        apiKeyService.topUp(key.id(), 500);
+        QuotaService.Allowed b = admit();   // 重建成版本 2：A 的预扣不在里面
+        complete(writer, quota, a, true);   // A 的预扣版本对不上：不退，直接扣实际费用
+        complete(writer, quota, b, true);
+        recover(writer);
+        assertConsistentWithTopUps(2, 500);
+    }
+
+    @Test
+    void settledThenRebuiltTwiceBeforeTheBillReachesTheDatabase() throws Exception {
+        UsageLogWriter writer = start();
+        repository.down = true;
+        complete(writer, quota, admit(), true); // 扣在版本 1 上，账单卡在日志里
+        apiKeyService.topUp(key.id(), 100);
+        admit();                                // 重建成版本 2（快照里没有那笔账单）
+        apiKeyService.topUp(key.id(), 100);
+        complete(writer, quota, admit(), true); // 重建成版本 3
+        repository.down = false;
+        recover(writer);                        // 版本 1 的账单入库时落后两个版本：标待对账，扣在版本 3 上
+        quota.releaseExpired(System.currentTimeMillis() + Duration.ofMinutes(16).toMillis());
+        assertConsistentWithTopUps(2, 200);
+    }
+
+    @Test
+    void redisLosesItsDataAfterSettlingBeforeTheBillIsPersisted() throws Exception {
+        UsageLogWriter writer = start();
+        repository.down = true;
+        complete(writer, quota, admit(), true); // Redis 里扣了，账单还在日志里
+        redis.getConnectionFactory().getConnection().serverCommands().flushAll(); // Redis 重启，没有持久化
+        complete(writer, quota, admit(), true); // 重建（版本由 MySQL 分配，不会倒退），再扣一笔
+        repository.down = false;
+        recover(writer);
+        assertConsistentWithTopUps(2, 0);
+    }
+
+    @Test
+    void redisLosesItsDataBetweenAdmissionAndSettlement() throws Exception {
+        UsageLogWriter writer = start();
+        QuotaService.Allowed a = admit();
+        redis.getConnectionFactory().getConnection().serverCommands().flushAll();
+        complete(writer, quota, a, true);       // 余额不在了：没扣，按待对账入库
+        complete(writer, quota, admit(), true);
+        recover(writer);
+        assertConsistentWithTopUps(2, 0);
+    }
+
+    @Test
+    void concurrentReconcilersAndAReplayedJournalChargeOnce() throws Exception {
+        double appliedBefore = meters.counter("gateway.quota.reconcile.applied").count();
+        UsageLogWriter writer = start();
+        QuotaService redisDown = spy(quota);
+        doReturn(QuotaService.FAILED).when(redisDown).settle(any(), anyInt(), anyLong(), anyLong());
+        for (int i = 0; i < 20; i++) {
+            complete(writer, redisDown, admit(), true); // 20 条待对账
+        }
+        writer.afterDatabaseWrite = () -> {
+            throw new UsageLogWriter.SimulatedCrash("after the database write");
+        };
+        await(() -> rows() > 0);                        // 写进库了一批，检查点没前进
+        writer.crashForTest();
+        UsageLogWriter replaying = start();             // 同一批日志再写一遍：按 request_id 跳过
+        await(() -> replaying.lagBytes() == 0 && rows() == 20);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        List<java.util.concurrent.Future<Integer>> runs = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            runs.add(pool.submit(() -> reconciler.reconcileOnce())); // 再加上后台本来就在跑的对账任务
+        }
+        for (var run : runs) {
+            run.get();
+        }
+        pool.shutdown();
+        await(() -> jdbc.queryForObject("SELECT COUNT(*) FROM usage_logs WHERE key_id = ? AND redis_pending",
+                Integer.class, key.id()) == 0);
+        // 不管哪个对账任务做的，每条只真正补一次
+        assertThat(meters.counter("gateway.quota.reconcile.applied").count() - appliedBefore)
+                .as("each pending bill applied exactly once across reconcilers").isEqualTo(20);
+        quota.releaseExpired(System.currentTimeMillis() + Duration.ofMinutes(16).toMillis());
+        assertConsistentWithTopUps(20, 0);
+    }
+
+    @Test
+    void manyInstancesSettlingWhileTopUpsAndRebuildsHappen() throws Exception {
+        // 两个"实例"（各自的日志目录和写库线程）并发结算，同时有人充值、Redis 余额被删掉重建、数据库时好时坏
+        Path second = Files.createTempDirectory(dir, "second");
+        List<UsageLogWriter> instances = List.of(start(), start(second));
+        java.util.concurrent.atomic.AtomicLong toppedUp = new java.util.concurrent.atomic.AtomicLong();
+        java.util.concurrent.atomic.AtomicInteger bills = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
+        Thread chaos = Thread.ofVirtual().start(() -> {
+            Random random = new Random(11);
+            while (running.get()) {
+                switch (random.nextInt(3)) {
+                    case 0 -> {
+                        apiKeyService.topUp(key.id(), 100);
+                        toppedUp.addAndGet(100);
+                    }
+                    case 1 -> redis.delete(QuotaService.balanceKey(key.id())); // 下一个请求重建
+                    default -> repository.down = !repository.down;
+                }
+                try {
+                    Thread.sleep(15);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        });
+        List<Thread> workers = new ArrayList<>();
+        for (int t = 0; t < 6; t++) {
+            UsageLogWriter writer = instances.get(t % 2);
+            workers.add(Thread.ofVirtual().start(() -> {
+                for (int i = 0; i < 40; i++) {
+                    QuotaService.Decision decision = quota.admit(key, ROUTE, 10, 100, UUID.randomUUID().toString());
+                    if (decision instanceof QuotaService.Allowed allowed) {
+                        complete(writer, quota, allowed, true);
+                        bills.incrementAndGet();
+                    }
+                }
+            }));
+        }
+        for (Thread worker : workers) {
+            worker.join();
+        }
+        running.set(false);
+        chaos.join();
+        repository.down = false;
+        for (UsageLogWriter writer : instances) {
+            await(() -> writer.lagBytes() == 0);
+        }
+        quota.releaseExpired(System.currentTimeMillis() + Duration.ofMinutes(16).toMillis());
+        reconciler.reconcileOnce();
+        admit(); // 余额可能刚被删：重建一次再比较
+        quota.releaseExpired(System.currentTimeMillis() + Duration.ofMinutes(16).toMillis());
+        assertThat(bills.get()).isEqualTo(240);
+        assertConsistentWithTopUps(240, toppedUp.get());
+    }
+
+    // ------------------------------------------------------------ 持久化级别、标记过期
+
+    @Test
+    void strictDoesNotChargeRedisBeforeTheBillIsOnDisk() throws Exception {
+        UsageLogWriter writer = start(dir, new com.sean.llm_gateway.config.GatewayProperties.Journal(
+                com.sean.llm_gateway.config.GatewayProperties.Journal.Durability.STRICT, Duration.ofMillis(50), 80, 95,
+                Duration.ofHours(1)));
+        writer.journal().slowFsyncMillis = 500; // fsync 比 flush-timeout 慢
+        UsageSettlement.Result result = complete(writer, quota, admit(), true);
+        assertThat(result.redisPending()).as("not settled in Redis").isTrue();
+        assertThat(redisBalance()).as("only the reservation is held").isEqualTo(INITIAL - 210);
+        writer.journal().slowFsyncMillis = 0;
+        recover(writer);              // 记录照样写进库（待对账），对账扣上
+        assertConsistent(1);
+    }
+
+    @Test
+    void bestEffortChargesRedisEvenWhenFsyncIsSlow() throws Exception {
+        UsageLogWriter writer = start(dir, new com.sean.llm_gateway.config.GatewayProperties.Journal(
+                com.sean.llm_gateway.config.GatewayProperties.Journal.Durability.BEST_EFFORT, Duration.ofMillis(50), 80,
+                95, Duration.ofHours(1)));
+        writer.journal().slowFsyncMillis = 500;
+        UsageSettlement.Result result = complete(writer, quota, admit(), true);
+        assertThat(result.redisPending()).isFalse();
+        assertThat(redisBalance()).isEqualTo(INITIAL - COST);
+        writer.journal().slowFsyncMillis = 0;
+        recover(writer);
+        assertConsistent(1);
+    }
+
+    @Test
+    void anExpiredMarkerDoesNotCauseASecondChargeWhenTheBillFinallyArrives() throws Exception {
+        // Redis 已结算 → 数据库长时间不可用 → 账单在日志里积压 → "已结算"标记过期 → 数据库恢复
+        UsageLogWriter writer = start();
+        repository.down = true;
+        QuotaService.Allowed a = admit();
+        complete(writer, quota, a, true);
+        redis.delete("gw:{k" + key.id() + "}:rec:" + a.admission().requestId()); // 标记过期
+        repository.down = false;
+        recover(writer);
+        // 账单自己带着"扣在哪个版本上"：版本没变，就不需要对账，用不到标记
         assertConsistent(1);
     }
 
@@ -292,7 +508,7 @@ class BillingFaultInjectionTests {
                 }
                 case 3 -> { // Redis 结算失败
                     QuotaService redisDown = spy(quota);
-                    doReturn(false).when(redisDown).settle(any(), anyInt(), anyLong());
+                    doReturn(QuotaService.FAILED).when(redisDown).settle(any(), anyInt(), anyLong(), anyLong());
                     complete(writer, redisDown, admission, true);
                     expectedRows++;
                 }
@@ -334,7 +550,7 @@ class BillingFaultInjectionTests {
 
     private UsageSettlement.Result complete(UsageLogWriter writer, QuotaService quotaService,
                                             QuotaService.Allowed admission, boolean syncBeforeSettle) {
-        return new UsageSettlement(writer, quotaService, syncBeforeSettle)
+        return new UsageSettlement(writer, quotaService, syncBeforeSettle, Duration.ofMillis(150))
                 .complete(usage(admission), admission, 150, COST);
     }
 
@@ -380,11 +596,32 @@ class BillingFaultInjectionTests {
         return start(Duration.ofMillis(10));
     }
 
+    private UsageLogWriter start(Path journalDir, com.sean.llm_gateway.config.GatewayProperties.Journal reliability) {
+        UsageLogWriter writer = new UsageLogWriter(repository, json, new SimpleMeterRegistry(), journalDir, 1 << 24,
+                Duration.ofMillis(10), 100, Duration.ofMillis(20), dir.resolve("no-legacy"),
+                Duration.ofMillis(300), Duration.ofMillis(200), reliability);
+        writers.add(writer);
+        writer.onSettledInDatabase(quota::forgetSettlements);
+        writer.start();
+        return writer;
+    }
+
+    private UsageLogWriter start(Path journalDir) {
+        UsageLogWriter writer = new UsageLogWriter(repository, json, new SimpleMeterRegistry(), journalDir, 1 << 24,
+                Duration.ofMillis(10), 100, Duration.ofMillis(20), dir.resolve("no-legacy"),
+                Duration.ofMillis(300), Duration.ofMillis(200));
+        writers.add(writer);
+        writer.onSettledInDatabase(quota::forgetSettlements);
+        writer.start();
+        return writer;
+    }
+
     private UsageLogWriter start(Duration fsyncInterval) {
         UsageLogWriter writer = new UsageLogWriter(repository, json, new SimpleMeterRegistry(), dir, 1 << 24,
                 fsyncInterval, 100, Duration.ofMillis(20), dir.resolve("no-legacy"),
                 Duration.ofMillis(300), Duration.ofMillis(200));
         writers.add(writer);
+        writer.onSettledInDatabase(quota::forgetSettlements);
         writer.start();
         return writer;
     }
@@ -409,6 +646,16 @@ class BillingFaultInjectionTests {
         long billed = jdbc.queryForObject("SELECT COALESCE(SUM(cost_micros), 0) FROM usage_logs WHERE key_id = ?",
                 Long.class, key.id());
         assertThat(databaseBalance()).as("database balance matches the bills").isEqualTo(INITIAL - billed);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM usage_logs WHERE key_id = ? AND redis_pending",
+                Integer.class, key.id())).as("nothing left to reconcile").isZero();
+        assertThat(redisBalance()).as("Redis matches the database").isEqualTo(databaseBalance());
+    }
+
+    private void assertConsistentWithTopUps(int expectedRows, long toppedUp) {
+        assertThat(rows()).as("bills").isEqualTo(expectedRows);
+        long billed = jdbc.queryForObject("SELECT COALESCE(SUM(cost_micros), 0) FROM usage_logs WHERE key_id = ?",
+                Long.class, key.id());
+        assertThat(databaseBalance()).as("database balance").isEqualTo(INITIAL + toppedUp - billed);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM usage_logs WHERE key_id = ? AND redis_pending",
                 Integer.class, key.id())).as("nothing left to reconcile").isZero();
         assertThat(redisBalance()).as("Redis matches the database").isEqualTo(databaseBalance());
@@ -445,7 +692,7 @@ class BillingFaultInjectionTests {
         }
 
         @Override
-        public int saveBatch(List<UsageRecord> batch, java.util.Set<String> settledEarlier) {
+        public Saved saveBatch(List<UsageRecord> batch, java.util.Map<String, Long> settledEarlier) {
             if (down) {
                 throw new DataAccessResourceFailureException("database is down");
             }
@@ -463,6 +710,14 @@ class BillingFaultInjectionTests {
         @Override
         public boolean reachable() {
             return !down && super.reachable();
+        }
+
+        @Override
+        public void markSettled(String requestId, long version) {
+            if (down) {
+                throw new DataAccessResourceFailureException("database is down");
+            }
+            super.markSettled(requestId, version);
         }
     }
 }

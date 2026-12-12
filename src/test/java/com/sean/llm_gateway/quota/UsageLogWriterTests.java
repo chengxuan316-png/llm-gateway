@@ -208,12 +208,12 @@ class UsageLogWriterTests {
         }
 
         @Override
-        public int saveBatch(List<UsageRecord> batch, java.util.Set<String> settledEarlier) {
+        public Saved saveBatch(List<UsageRecord> batch, java.util.Map<String, Long> settledEarlier) {
             calls.incrementAndGet();
             if (down) {
                 throw new DataAccessResourceFailureException("database is down");
             }
-            clearPending(settledEarlier);
+            clearPending(settledEarlier.keySet());
             int fresh = 0;
             for (UsageRecord r : batch) {
                 if (saved.putIfAbsent(r.requestId(), r) == null) {
@@ -221,7 +221,7 @@ class UsageLogWriterTests {
                     billedMicros.addAndGet((int) r.costMicros());
                 }
             }
-            return fresh;
+            return new Saved(fresh, java.util.Map.of());
         }
 
         @Override
