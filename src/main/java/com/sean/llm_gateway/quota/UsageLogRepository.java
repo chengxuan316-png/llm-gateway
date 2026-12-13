@@ -3,7 +3,6 @@ package com.sean.llm_gateway.quota;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -69,7 +68,62 @@ public class UsageLogRepository {
      * @param settledEarlier 之前已经按待对账写进库、后来才收到结算结果的请求（请求 ID → 费用扣在哪个版本上）：
      *                       在同一个事务里清掉标记，前提是这个版本仍是 key 的当前版本（见 {@link #markSettled}）
      */
-    public Saved saveBatch(List<UsageRecord> batch, Map<String, Long> settledEarlier) {
+    /** 批次内部按 request_id 去重的结果：kept 每个 ID 一条；conflicts 是同一个 ID 但计费内容不同的全部记录 */
+    public record Deduped(List<UsageRecord> kept, List<UsageRecord> conflicts) {
+    }
+
+    /** 同一个 request_id 在一批里出现了多次、而且计费内容不一样：不知道哪条是对的，不能替人选一条入账 */
+    public static final class ConflictingDuplicateException extends IllegalArgumentException {
+        private final transient List<UsageRecord> records;
+
+        public ConflictingDuplicateException(List<UsageRecord> records) {
+            super("conflicting usage records for request "
+                    + records.stream().map(UsageRecord::requestId).distinct().toList());
+            this.records = List.copyOf(records);
+        }
+
+        public List<UsageRecord> records() {
+            return records;
+        }
+    }
+
+    /**
+     * 批次内部按 request_id 去重。数据库里已有的 ID 由 saveBatch 过滤，但同一批里的两条相同 ID 都是"新"的，
+     * 一起插入会撞唯一索引，整个事务回滚；而撞唯一索引被当成"可以重试"（并发写同一批时确实是），
+     * 结果是同一批永远写不进去，Kafka 那边整个分区卡住。
+     *
+     * 计费内容（key、是否计费、模型、token 数、费用）相同的，是同一条账单被发了两次：留第一条。
+     * 计费内容不同的：留下哪条都可能记错账，全部挑出来（conflicts），由调用方送去人工处理。
+     */
+    public static Deduped dedupe(List<UsageRecord> records) {
+        Map<String, UsageRecord> first = new java.util.LinkedHashMap<>();
+        Set<String> conflicting = new java.util.HashSet<>();
+        for (UsageRecord r : records) {
+            UsageRecord seen = first.putIfAbsent(r.requestId(), r);
+            if (seen != null && !sameCharge(seen, r)) {
+                conflicting.add(r.requestId());
+            }
+        }
+        if (first.size() == records.size()) {
+            return new Deduped(records, List.of());
+        }
+        List<UsageRecord> kept = first.values().stream().filter(r -> !conflicting.contains(r.requestId())).toList();
+        List<UsageRecord> conflicts = records.stream().filter(r -> conflicting.contains(r.requestId())).toList();
+        return new Deduped(kept, conflicts);
+    }
+
+    private static boolean sameCharge(UsageRecord a, UsageRecord b) {
+        return a.keyId() == b.keyId() && a.metered() == b.metered() && a.costMicros() == b.costMicros()
+                && a.promptTokens() == b.promptTokens() && a.completionTokens() == b.completionTokens()
+                && java.util.Objects.equals(a.model(), b.model());
+    }
+
+    public Saved saveBatch(List<UsageRecord> records, Map<String, Long> settledEarlier) {
+        Deduped deduped = dedupe(records);
+        if (!deduped.conflicts().isEmpty()) {
+            throw new ConflictingDuplicateException(deduped.conflicts());
+        }
+        List<UsageRecord> batch = deduped.kept();
         if (batch.isEmpty()) {
             settledEarlier.forEach(this::markSettled);
             return Saved.NOTHING;
@@ -321,17 +375,6 @@ public class UsageLogRepository {
     public record Pending(long id, String requestId, long keyId, long costMicros) {
     }
 
-    /** 数据库余额，和同一时刻还在等对账的请求：在一个事务里读，彼此一致。 */
-    public record BalanceSnapshot(Long balanceMicros, List<String> pendingRequestIds) {
-    }
-
-    public List<Pending> pending(int limit) {
-        return jdbc.query("""
-                SELECT id, request_id, key_id, cost_micros FROM usage_logs
-                WHERE redis_pending = TRUE ORDER BY id LIMIT ?""",
-                (rs, i) -> new Pending(rs.getLong(1), rs.getString(2), rs.getLong(3), rs.getLong(4)), limit);
-    }
-
     /** 数据库现在能不能连上：暂停计费请求之后用它探测要不要恢复。 */
     public boolean reachable() {
         try {
@@ -374,29 +417,6 @@ public class UsageLogRepository {
     public int pendingCount() {
         Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM usage_logs WHERE redis_pending = TRUE", Integer.class);
         return count == null ? 0 : count;
-    }
-
-    public void clearPending(Collection<String> requestIds) {
-        if (requestIds.isEmpty()) {
-            return;
-        }
-        String placeholders = String.join(",", Collections.nCopies(requestIds.size(), "?"));
-        jdbc.update("UPDATE usage_logs SET redis_pending = FALSE WHERE request_id IN (" + placeholders + ")",
-                requestIds.toArray());
-    }
-
-    public BalanceSnapshot balanceWithPending(long keyId) {
-        return transaction.execute(status -> {
-            List<Long> balance = jdbc.query("SELECT balance_micros FROM api_keys WHERE id = ?",
-                    (rs, i) -> {
-                        long value = rs.getLong(1);
-                        return rs.wasNull() ? null : value;
-                    }, keyId);
-            List<String> pending = jdbc.queryForList(
-                    "SELECT request_id FROM usage_logs WHERE key_id = ? AND redis_pending = TRUE",
-                    String.class, keyId);
-            return new BalanceSnapshot(balance.isEmpty() ? null : balance.get(0), pending);
-        });
     }
 
     /** 某个 key 最近的请求记录，给管理接口用。 */

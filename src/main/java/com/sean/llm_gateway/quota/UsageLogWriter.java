@@ -85,6 +85,7 @@ public class UsageLogWriter {
     private final Counter notDurable;
     private final Counter badLines;
     private final Counter corruptLines;
+    private final Counter conflictingDuplicates;
     private final Counter corruptCheckpoints;
 
     /** 计费请求是否暂停：某条计费记录日志和数据库都存不进去时暂停，到 probeAt 再探测一次 */
@@ -206,6 +207,9 @@ public class UsageLogWriter {
         this.badLines = Counter.builder("gateway.usage.journal.bad.lines").register(meters);
         // 校验和对不上的行：磁盘或文件系统损坏。大于 0 要告警，挪到一边的行需要人工核对
         this.corruptLines = Counter.builder("gateway.usage.journal.corrupt.lines").register(meters);
+        this.conflictingDuplicates = Counter.builder("gateway.usage.conflicting.duplicates")
+                .description("usage records sharing a request ID with different charges, set aside for a person")
+                .register(meters);
         this.corruptCheckpoints = Counter.builder("gateway.usage.journal.corrupt.checkpoints").register(meters);
         this.position = loadCheckpoint();
         // 积压的字节数：数据库挂了它就涨，恢复后应该降回 0
@@ -447,12 +451,13 @@ public class UsageLogWriter {
                     Thread.sleep(idlePoll);
                     continue;
                 }
+                List<UsageRecord> records = withoutConflictingDuplicates(batch.records());
                 try {
                     if (sink == null) {
-                        UsageLogRepository.Saved saved = repository.saveBatch(batch.records(), batch.settledEarlier());
+                        UsageLogRepository.Saved saved = repository.saveBatch(records, batch.settledEarlier());
                         onSettledInDatabase.accept(saved.settledNow());
                     } else {
-                        sink.write(batch.records(), batch.settledEarlier()); // 消费者写库之后再清 Redis 标记
+                        sink.write(records, batch.settledEarlier()); // 消费者写库之后再清 Redis 标记
                     }
                 } catch (RuntimeException e) {
                     // 数据库不可用：记录还在日志里，什么都不会丢，等一会儿从同一个位置重试
@@ -667,6 +672,32 @@ public class UsageLogWriter {
         } catch (RuntimeException e) {
             return setAside(bytes, start, length, at, badLines, e.getMessage());
         }
+    }
+
+    /**
+     * 同一批里同一个 request_id 出现多次：计费内容相同的只留一条（saveBatch 也会这样做）；计费内容不同的不知道哪条对，
+     * 全部挪到 conflicting-duplicates.jsonl 留给人工处理、计数告警，其余照常写。
+     * 不挪走的话 saveBatch 每次都拒绝这一批，写库线程从同一个位置无限重试，后面的账单全部卡住。
+     */
+    private List<UsageRecord> withoutConflictingDuplicates(List<UsageRecord> records) {
+        UsageLogRepository.Deduped deduped = UsageLogRepository.dedupe(records);
+        if (deduped.conflicts().isEmpty()) {
+            return deduped.kept();
+        }
+        conflictingDuplicates.increment(deduped.conflicts().size());
+        log.error("{} usage records share a request ID but disagree on the charge; moved to conflicting-duplicates.jsonl: {}",
+                deduped.conflicts().size(), deduped.conflicts().stream().map(UsageRecord::requestId).distinct().toList());
+        try {
+            StringBuilder lines = new StringBuilder();
+            for (UsageRecord r : deduped.conflicts()) {
+                lines.append(json.writeValueAsString(r)).append('\n');
+            }
+            Files.write(journal.dir().resolve("conflicting-duplicates.jsonl"), lines.toString().getBytes(StandardCharsets.UTF_8),
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (IOException io) {
+            log.error("could not save the conflicting records either", io);
+        }
+        return deduped.kept();
     }
 
     /** 坏行不能卡住后面所有记录：原样存到一边留给人工处理，继续往下读 */

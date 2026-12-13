@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
@@ -12,10 +13,17 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.WakeupException;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.Producer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.context.SmartLifecycle;
@@ -46,7 +54,9 @@ import tools.jackson.databind.json.JsonMapper;
  *     计数告警，跳过它继续。不能直接丢：里面是钱，要人工处理。死信也发不出去，就不跳过，继续重试。
  * 结构在写库之前先校验（{@link #validate}），不让 null 一路走到 SQL 里变成空指针。
  * 分类见 {@link #recoverable}：只有明确是"数据库暂时不可用"的异常才重试，拿不准的一律当数据问题送死信，
- * 宁可让人多看一条死信，也不能让一个分区永远卡住。
+ * 宁可让人多看一条死信，也不能让一个分区永远卡住。唯一索引冲突虽然算可恢复（并发写同一批），
+ * 同一条消息连续撞 {@value #MAX_DUPLICATE_KEY_RETRIES} 次以上也送死信。
+ * 批次内部的重复 request_id 见 {@link #apply}。
  */
 @Component
 @ConditionalOnExpression("'${gateway.usage.sink:jdbc}' == 'kafka' and ${gateway.usage.kafka.consume:true}")
@@ -55,35 +65,66 @@ public class KafkaUsageConsumer implements SmartLifecycle {
     private static final Logger log = LoggerFactory.getLogger(KafkaUsageConsumer.class);
     private static final long MAX_BACKOFF_MILLIS = 10_000;
 
+    /** 同一条消息撞唯一索引最多重试几次：再均衡时的并发写一两次就过去了，一直撞说明是数据问题 */
+    static final int MAX_DUPLICATE_KEY_RETRIES = 3;
+
+    /** 建 Kafka 客户端：生产环境连真的 Kafka，测试换成 MockConsumer / MockProducer */
+    interface Clients {
+        Consumer<String, byte[]> consumer(Properties props);
+
+        Producer<String, byte[]> producer(Properties props);
+    }
+
+    private static final Clients KAFKA = new Clients() {
+        @Override
+        public Consumer<String, byte[]> consumer(Properties props) {
+            return new KafkaConsumer<>(props, new StringDeserializer(), new ByteArrayDeserializer());
+        }
+
+        @Override
+        public Producer<String, byte[]> producer(Properties props) {
+            return new KafkaProducer<>(props, new StringSerializer(), new ByteArraySerializer());
+        }
+    };
+
     private final UsageLogRepository repository;
     private final QuotaService quota;
     private final JsonMapper json;
     private final MeterRegistry meters;
+    private final Clients clients;
     private final Properties props = new Properties();
     private final String topic;
     private final Counter batches;
     private final Counter inserted;
     private final Counter failures;
     private final Counter deadLetters;
+    private final Counter conflicts;
     private final String deadLetterTopic;
+    private volatile long backoffMillis = 200;
     private volatile boolean running;
-    private volatile KafkaConsumer<String, byte[]> consumer;
+    private volatile Consumer<String, byte[]> consumer;
     private Thread worker;
 
+    @Autowired
     public KafkaUsageConsumer(UsageLogRepository repository, QuotaService quota, JsonMapper json, MeterRegistry meters,
                               @Value("${gateway.usage.kafka.bootstrap-servers}") String bootstrapServers,
                               @Value("${gateway.usage.kafka.topic}") String topic,
                               @Value("${gateway.usage.kafka.group}") String group) {
+        this(repository, quota, json, meters, bootstrapServers, topic, group, KAFKA);
+    }
+
+    KafkaUsageConsumer(UsageLogRepository repository, QuotaService quota, JsonMapper json, MeterRegistry meters,
+                       String bootstrapServers, String topic, String group, Clients clients) {
         this.repository = repository;
         this.quota = quota;
         this.json = json;
         this.meters = meters;
+        this.clients = clients;
         this.topic = topic;
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ConsumerConfig.GROUP_ID_CONFIG, group);
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest"); // 新的消费组从头读：不漏掉建组之前发的账单
-        props.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
         props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 20);
         this.batches = Counter.builder("gateway.usage.kafka.consumed").tag("unit", "batches").register(meters);
         this.inserted = Counter.builder("gateway.usage.kafka.consumed").tag("unit", "inserted").register(meters);
@@ -91,63 +132,84 @@ public class KafkaUsageConsumer implements SmartLifecycle {
         this.deadLetters = Counter.builder("gateway.usage.kafka.dead.letters")
                 .description("usage batches that could not be read and were parked in the dead-letter topic")
                 .register(meters);
+        this.conflicts = Counter.builder("gateway.usage.conflicting.duplicates")
+                .description("usage records sharing a request ID with different charges, set aside for a person")
+                .register(meters);
         this.deadLetterTopic = topic + ".dlq";
     }
 
+    /** 测试用：退避的起点（默认 200ms，测试里调小） */
+    void backoffMillis(long millis) {
+        this.backoffMillis = millis;
+    }
+
     private void run() {
-        long backoff = 200;
         Properties producerProps = new Properties();
-        producerProps.put(org.apache.kafka.clients.producer.ProducerConfig.BOOTSTRAP_SERVERS_CONFIG,
-                props.get(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG));
-        producerProps.put(org.apache.kafka.clients.producer.ProducerConfig.ACKS_CONFIG, "all");
-        try (KafkaConsumer<String, byte[]> c = new KafkaConsumer<>(props, new StringDeserializer(),
-                new ByteArrayDeserializer()); KafkaClientMetrics metrics = new KafkaClientMetrics(c);
-             org.apache.kafka.clients.producer.KafkaProducer<String, byte[]> dlq =
-                     new org.apache.kafka.clients.producer.KafkaProducer<>(producerProps,
-                             new org.apache.kafka.common.serialization.StringSerializer(),
-                             new org.apache.kafka.common.serialization.ByteArraySerializer())) {
+        producerProps.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, props.get(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG));
+        producerProps.put(ProducerConfig.ACKS_CONFIG, "all");
+        try (Consumer<String, byte[]> c = clients.consumer(props);
+             KafkaClientMetrics metrics = new KafkaClientMetrics(c);
+             Producer<String, byte[]> dlq = clients.producer(producerProps)) {
             metrics.bindTo(meters);
             consumer = c;
             c.subscribe(List.of(topic));
-            while (running) {
-                ConsumerRecords<String, byte[]> polled = c.poll(Duration.ofMillis(500));
-                for (TopicPartition partition : polled.partitions()) {
-                    for (ConsumerRecord<String, byte[]> message : polled.records(partition)) {
-                        try {
-                            try {
-                                apply(message.value());
-                            } catch (RuntimeException e) {
-                                if (recoverable(e)) {
-                                    throw e; // 数据库的问题：下面退回位移重试
-                                }
-                                deadLetter(dlq, partition, message, e);
-                            }
-                            c.commitSync(Map.of(partition, new OffsetAndMetadata(message.offset() + 1)));
-                            backoff = 200;
-                        } catch (WakeupException e) {
-                            throw e;
-                        } catch (RuntimeException e) {
-                            failures.increment();
-                            log.warn("could not write usage batch {}@{} to the database, retrying in {}ms: {}",
-                                    partition, message.offset(), backoff, e.getMessage());
-                            try {
-                                c.seek(partition, message.offset()); // 下次 poll 从这条重新读
-                            } catch (IllegalStateException revoked) {
-                                // 分区刚被分给了别的实例（再均衡）：它会从最后提交的位移接着处理
-                            }
-                            sleep(backoff);
-                            backoff = Math.min(backoff * 2, MAX_BACKOFF_MILLIS);
-                            break; // 这个分区后面的先不处理，保持顺序
-                        }
-                    }
-                }
-            }
+            consume(c, dlq);
         } catch (WakeupException e) {
             // stop() 叫醒的
         } catch (RuntimeException e) {
             log.error("Kafka usage consumer stopped", e);
         } finally {
             consumer = null;
+        }
+    }
+
+    private void consume(Consumer<String, byte[]> c, Producer<String, byte[]> dlq) {
+        long backoff = backoffMillis;
+        TopicPartition failedPartition = null;
+        long failedOffset = -1;
+        int duplicateKeyFailures = 0;
+        while (running) {
+            ConsumerRecords<String, byte[]> polled = c.poll(Duration.ofMillis(500));
+            for (TopicPartition partition : polled.partitions()) {
+                for (ConsumerRecord<String, byte[]> message : polled.records(partition)) {
+                    try {
+                        try {
+                            apply(message, partition, dlq);
+                        } catch (RuntimeException e) {
+                            boolean sameMessage = partition.equals(failedPartition) && message.offset() == failedOffset;
+                            if (e instanceof org.springframework.dao.DuplicateKeyException) {
+                                duplicateKeyFailures = sameMessage ? duplicateKeyFailures + 1 : 1;
+                            }
+                            boolean stuckOnDuplicates = e instanceof org.springframework.dao.DuplicateKeyException
+                                    && duplicateKeyFailures > MAX_DUPLICATE_KEY_RETRIES;
+                            if (recoverable(e) && !stuckOnDuplicates) {
+                                failedPartition = partition;
+                                failedOffset = message.offset();
+                                throw e; // 数据库的问题：下面退回位移重试
+                            }
+                            deadLetter(dlq, partition, message, message.value(), e);
+                        }
+                        c.commitSync(Map.of(partition, new OffsetAndMetadata(message.offset() + 1)));
+                        backoff = backoffMillis;
+                        failedPartition = null;
+                        duplicateKeyFailures = 0;
+                    } catch (WakeupException e) {
+                        throw e;
+                    } catch (RuntimeException e) {
+                        failures.increment();
+                        log.warn("could not write usage batch {}@{} to the database, retrying in {}ms: {}",
+                                partition, message.offset(), backoff, e.getMessage());
+                        try {
+                            c.seek(partition, message.offset()); // 下次 poll 从这条重新读
+                        } catch (IllegalStateException revoked) {
+                            // 分区刚被分给了别的实例（再均衡）：它会从最后提交的位移接着处理
+                        }
+                        sleep(backoff);
+                        backoff = Math.min(backoff * 2, MAX_BACKOFF_MILLIS);
+                        break; // 这个分区后面的先不处理，保持顺序
+                    }
+                }
+            }
         }
     }
 
@@ -158,10 +220,21 @@ public class KafkaUsageConsumer implements SmartLifecycle {
         }
     }
 
-    /** 写一批：和写库线程直接写库是同一个方法，按 request_id 去重 */
-    void apply(byte[] value) {
-        KafkaUsageSink.Batch batch = validate(value);
-        UsageLogRepository.Saved saved = repository.saveBatch(batch.records(),
+    /**
+     * 写一批：和写库线程直接写库是同一个方法，按 request_id 去重。
+     * 批次内部同一个 request_id 出现多次：计费内容相同的只写一条；计费内容不同的（金额、key、token 数、模型不一样）
+     * 不知道哪条对，单独打包送死信、计数告警，这一批其余的照常写。先送死信再写库：死信发不出去就整条重试，不会丢。
+     */
+    void apply(ConsumerRecord<String, byte[]> message, TopicPartition partition, Producer<String, byte[]> dlq) {
+        KafkaUsageSink.Batch batch = validate(message.value());
+        UsageLogRepository.Deduped deduped = UsageLogRepository.dedupe(batch.records());
+        if (!deduped.conflicts().isEmpty()) {
+            conflicts.increment(deduped.conflicts().size());
+            byte[] parked = json.writeValueAsBytes(new KafkaUsageSink.Batch(batch.instance(), deduped.conflicts(), Map.of()));
+            deadLetter(dlq, partition, message, parked,
+                    new UsageLogRepository.ConflictingDuplicateException(deduped.conflicts()));
+        }
+        UsageLogRepository.Saved saved = repository.saveBatch(deduped.kept(),
                 batch.settledEarlier() == null ? Map.of() : batch.settledEarlier());
         batches.increment();
         inserted.increment(saved.inserted());
@@ -246,10 +319,9 @@ public class KafkaUsageConsumer implements SmartLifecycle {
                 || e instanceof java.sql.SQLException;
     }
 
-    private void deadLetter(org.apache.kafka.clients.producer.KafkaProducer<String, byte[]> dlq, TopicPartition partition,
-                            ConsumerRecord<String, byte[]> message, RuntimeException why) {
-        var record = new org.apache.kafka.clients.producer.ProducerRecord<>(deadLetterTopic, message.key(),
-                message.value());
+    private void deadLetter(Producer<String, byte[]> dlq, TopicPartition partition, ConsumerRecord<String, byte[]> message,
+                            byte[] value, RuntimeException why) {
+        var record = new ProducerRecord<>(deadLetterTopic, message.key(), value);
         String reason = why.getClass().getSimpleName() + ": " + why.getMessage();
         record.headers().add("x-error", reason.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         record.headers().add("x-source", (partition + "@" + message.offset())
@@ -288,7 +360,7 @@ public class KafkaUsageConsumer implements SmartLifecycle {
     @Override
     public synchronized void stop() {
         running = false;
-        KafkaConsumer<String, byte[]> c = consumer;
+        Consumer<String, byte[]> c = consumer;
         if (c != null) {
             c.wakeup();
         }

@@ -757,14 +757,6 @@ class BillingFaultInjectionTests {
         }
 
         @Override
-        public void clearPending(java.util.Collection<String> requestIds) {
-            if (down) {
-                throw new DataAccessResourceFailureException("database is down");
-            }
-            super.clearPending(requestIds);
-        }
-
-        @Override
         public boolean reachable() {
             return !down && super.reachable();
         }

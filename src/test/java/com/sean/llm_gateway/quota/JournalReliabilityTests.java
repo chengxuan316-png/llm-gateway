@@ -1,6 +1,7 @@
 package com.sean.llm_gateway.quota;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -44,6 +45,31 @@ class JournalReliabilityTests {
             } catch (RuntimeException ignored) {
                 // 已经"崩溃"的实例
             }
+        }
+    }
+
+    @Test
+    void afterAFailedFsyncTheJournalRefusesWritesUntilAProbeSucceedsThenStartsANewSegment() throws Exception {
+        // fsync 失败之后，不能当作什么都没发生、继续往同一个文件后面追加（那个文件里有多少真的落了盘已经说不清）。
+        // 先拒绝写（写库线程改走同步写库），探测成功后换一个新段继续
+        Path journalDir = Files.createDirectories(dir.resolve("probe"));
+        try (UsageJournal journal = new UsageJournal(journalDir, 1 << 20, Duration.ZERO)) {
+            long first = journal.append("{\"n\":1}".getBytes());
+            assertThat(journal.awaitDurable(first, Duration.ofSeconds(1))).isTrue();
+
+            journal.failFsyncs = true;
+            long second = journal.append("{\"n\":2}".getBytes());
+            assertThatThrownBy(() -> journal.awaitDurable(second, Duration.ofSeconds(1)))
+                    .isInstanceOf(java.io.UncheckedIOException.class);
+            assertThatThrownBy(() -> journal.append("{\"n\":3}".getBytes()))
+                    .hasMessageContaining("unusable after a failed fsync");
+            assertThat(journal.probe()).as("still failing").isFalse();
+
+            journal.failFsyncs = false;
+            assertThat(journal.probe()).isTrue();
+            long fourth = journal.append("{\"n\":4}".getBytes());
+            assertThat(journal.awaitDurable(fourth, Duration.ofSeconds(1))).isTrue();
+            assertThat(UsageJournal.segments(journalDir)).as("recovery opened a fresh segment").hasSize(2);
         }
     }
 

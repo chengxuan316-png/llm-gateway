@@ -37,3 +37,7 @@ data/
 chaos/out/
 cluster/out/
 eval/out/
+
+### 本地临时文件（工具生成，不提交） ###
+.claude-tmp/
+Claude outputs/

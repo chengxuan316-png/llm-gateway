@@ -4,6 +4,12 @@
 
 Java 21 · Spring Boot 4 · **虚拟线程** · MySQL · Redis（Lua）· Caffeine · Resilience4j · Prometheus / Grafana · OpenTelemetry / Tempo · Testcontainers
 
+## 文档入口
+
+- [架构](docs/architecture.md)：部署图、请求时序、计费状态机、组件和关键设计决策
+- [压测报告](docs/report-benchmark.md)：虚拟 / 平台线程、A–G 资源矩阵、30 分钟长跑、舱壁对照、刷盘策略
+- [故障恢复报告](docs/report-recovery.md)：进程崩溃、Redis、MySQL、磁盘、上游、客户端、Kafka、并发竞态，每一项怎么恢复、用什么验证
+
 ## 核心数据
 
 约 10 秒的流式长响应，800 并发，同一份代码只切换 `spring.threads.virtual.enabled`（[完整压测报告](docs/benchmark.md)）：

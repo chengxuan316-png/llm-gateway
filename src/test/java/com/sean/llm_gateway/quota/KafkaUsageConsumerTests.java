@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.sql.SQLTransientConnectionException;
+import java.util.List;
 
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -66,6 +67,17 @@ class KafkaUsageConsumerTests {
         String negative = GOOD.replace("\"costMicros\":3", "\"costMicros\":-3");
         assertThatThrownBy(() -> consumer.validate(("{\"records\":[" + negative + "]}").getBytes()))
                 .isInstanceOf(KafkaUsageConsumer.InvalidBatchException.class);
+    }
+
+    @Test
+    void recordsWithoutAKeyATimeOrAnIdAreRejected() {
+        for (String broken : List.of(GOOD.replace("\"keyId\":7", "\"keyId\":0"),
+                GOOD.replace(",\"createdAt\":\"2026-12-13T10:00:00\"", ""),
+                GOOD.replace("\"requestId\":\"r-1\"", "\"requestId\":\"  \""),
+                GOOD.replace("\"latencyMs\":4", "\"latencyMs\":-1"))) {
+            assertThatThrownBy(() -> consumer.validate(("{\"records\":[" + broken + "]}").getBytes()))
+                    .as(broken).isInstanceOf(KafkaUsageConsumer.InvalidBatchException.class);
+        }
     }
 
     @Test

@@ -132,6 +132,30 @@ class UsageLogWriterTests {
     }
 
     @Test
+    void copiesOfOneRequestThatDisagreeOnTheChargeAreSetAsideAndDoNotBlockTheJournal() throws Exception {
+        // 写库会拒绝这样的一批（UsageLogRepository.dedupe）：不挪走的话写库线程从同一个位置无限重试
+        repository.down = true;
+        UsageLogWriter writer = start(1 << 20);
+        UsageRecord bill = record();
+        UsageRecord sameIdOtherCost = new UsageRecord(bill.requestId(), 7, true, "gpt-test", "stub", false, 200, "OK",
+                3, 1, false, 999, 120, 450, LocalDateTime.of(2026, 12, 10, 20, 0));
+        UsageRecord twice = record();
+        writer.submit(bill);
+        writer.submit(sameIdOtherCost);
+        writer.submit(twice);
+        writer.submit(twice);
+        repository.down = false;
+
+        UsageRecord after = record();
+        writer.submit(after);
+        await(() -> repository.saved.containsKey(after.requestId()));
+        assertThat(repository.saved).containsOnlyKeys(twice.requestId(), after.requestId());
+        assertThat(repository.billedMicros.get()).as("the duplicate is billed once").isEqualTo(2 * 13);
+        List<String> parked = Files.readAllLines(dir.resolve("conflicting-duplicates.jsonl"));
+        assertThat(parked).hasSize(2).allMatch(line -> line.contains(bill.requestId()));
+    }
+
+    @Test
     void legacySpillFilesAreImported() throws Exception {
         Path legacy = dir.resolveSibling(dir.getFileName() + "-legacy");
         Files.createDirectories(legacy);
@@ -224,8 +248,7 @@ class UsageLogWriterTests {
             return new Saved(fresh, java.util.Map.of());
         }
 
-        @Override
-        public void clearPending(java.util.Collection<String> requestIds) {
+        void clearPending(java.util.Collection<String> requestIds) {
             if (down) {
                 throw new DataAccessResourceFailureException("database is down");
             }

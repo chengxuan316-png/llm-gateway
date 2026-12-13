@@ -93,7 +93,11 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      # 启动验证：健康检查 UP、非 root、计费请求（流式和非流式）、账单入库、两本账一致、docker stop 正常退出
+      # 先测冒烟用的响应检查脚本本身：正确答案能过，只发一个 token 就结束、正文后出现 error 等情况都拦得住
+      - name: Test the response checker
+        run: python3 ci/test_check_response.py
+
+      # 启动验证：健康检查 UP、非 root、流式和非流式响应逐字核对、账单类型状态金额、两本账余额都是预期值、docker stop 正常退出
       - name: Start the image and smoke-test it
         run: bash ci/smoke-image.sh llm-gateway:${{ github.sha }}
 
