@@ -59,7 +59,8 @@ public record GatewayProperties(
      * @param diskWarningThreshold  日志所在磁盘用到这个百分比就告警
      * @param diskCriticalThreshold 用到这个百分比（STRICT）暂停计费请求：再写下去，日志写不进去时账单只能走数据库
      * @param maxBacklogAge       最老一条还没写进数据库的记录等了多久（STRICT 下超过就暂停计费请求）。
-     *                            它必须远小于 Redis "已结算"标记的兜底过期时间（30 天），对账的幂等才有保证
+     *                            "已结算"标记和余额在同一个 key 里、没有过期时间，对账的幂等不依赖它；
+     *                            它限制的是数据库长时间不可用时，有多少钱只记在本机磁盘上
      */
     public record Journal(
             @DefaultValue("STRICT") Durability durability,
@@ -83,8 +84,11 @@ public record GatewayProperties(
      * @param localShare          降级期间，整个集群放行 key 正常限额的多大比例（再按存活实例数分给每个实例）
      * @param localRpmLimit       没设 RPM 上限的 key，降级期间整个集群每分钟最多放行多少个
      * @param maxDegradedDuration 降级超过这么久就认为是长时间故障：计费 key 的请求暂停，不再靠应急预算
-     * @param emergencyBudget     降级期间每个 key 整个集群最多花多少（微美元，按预估费用算），再按实例数分
+     * @param emergencyBudget     每个预算窗口里，降级放行的请求每个 key 整个集群最多花多少（微美元，按预估费用算），再按实例数分
      * @param assumedInstances    不知道集群有几个实例时（Redis 一启动就不可用，从没拿到过实例名单）按这么多算
+     * @param recoveryPeriod      Redis 连续这么久没出错才算恢复；期间再出错算同一次故障（防抖动）
+     * @param budgetWindow        应急预算按固定时间窗口算（不是按故障次数），Redis 反复抖动也只有一份预算
+     * @param maxDegradedPerWindow 一个预算窗口里累计降级超过这么久，也暂停计费请求（每次都很短、但很频繁的抖动）
      */
     public record Degradation(
             @DefaultValue("LOCAL_FALLBACK") Mode mode,
@@ -92,10 +96,13 @@ public record GatewayProperties(
             @DefaultValue("60") int localRpmLimit,
             @DefaultValue("30s") Duration maxDegradedDuration,
             @DefaultValue("100000") long emergencyBudget,
-            @DefaultValue("3") int assumedInstances) {
+            @DefaultValue("3") int assumedInstances,
+            @DefaultValue("30s") Duration recoveryPeriod,
+            @DefaultValue("1h") Duration budgetWindow,
+            @DefaultValue("2m") Duration maxDegradedPerWindow) {
 
         public static final Degradation DEFAULT = new Degradation(Mode.LOCAL_FALLBACK, 0.5, 60, Duration.ofSeconds(30),
-                100_000, 3);
+                100_000, 3, Duration.ofSeconds(30), Duration.ofHours(1), Duration.ofMinutes(2));
 
         public enum Mode { FAIL_OPEN, LOCAL_FALLBACK, FAIL_CLOSED }
     }
@@ -135,11 +142,12 @@ public record GatewayProperties(
      * @param tokenizer           上游没返回 usage 时用哪个分词器估算（o200k_base、cl100k_base），默认 o200k_base
      * @param tokenCalibration    估算值乘以这个系数：分词器和这个模型真正的分词器不一样时，用评测数据校准（默认 1）
      * @param tokenCalibrationCjk 中日韩文字部分单独的系数（这部分各家分词器差别最大），默认同 tokenCalibration
+     * @param strategy            首选上游怎么挑：weighted（默认，按权重随机）或 latency（最近延迟最低的，见 RoutePlan）
      */
     public record ModelRoute(String provider, String upstreamModel, List<Target> targets,
                              BigDecimal inputPrice, BigDecimal outputPrice, Map<String, String> requestDefaults,
                              List<String> dropFields, String tokenizer, Double tokenCalibration,
-                             Double tokenCalibrationCjk) {
+                             Double tokenCalibrationCjk, String strategy) {
     }
 
     /**

@@ -16,7 +16,7 @@ import com.sean.llm_gateway.config.GatewayProperties;
  *   RESERVED        准入时预扣    Redis：预扣记录 res:{id}（金额:余额版本），在途登记表 resv（截止时间）
  *   USAGE_RECORDED  用量记账      本地日志一行，redis_pending=true、awaitSettle=true（日志写不进去就直接写库）
  *   DURABLE         确认落盘      本地日志已 fsync（组提交）
- *   SETTLED         Redis 结算    Redis："已结算"标记 rec:{id}；本地日志再追加一行结算结果
+ *   SETTLED         Redis 结算    Redis：账户 hash 里的"已结算"标记 s:{id}；本地日志再追加一行结算结果
  *   PERSISTED       写进数据库    usage_logs 一行（request_id 唯一）+ api_keys 余额扣减，同一个事务
  *   RECONCILED      两边对齐      usage_logs.redis_pending=false
  *

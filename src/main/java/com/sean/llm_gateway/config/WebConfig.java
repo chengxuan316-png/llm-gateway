@@ -48,12 +48,16 @@ public class WebConfig {
      */
     @Bean
     RedisMessageListenerContainer keyInvalidationListener(RedisConnectionFactory connectionFactory,
-                                                          ApiKeyCache cache) {
+                                                          ApiKeyCache cache,
+                                                          com.sean.llm_gateway.provider.RouteRefresher routes) {
         RedisMessageListenerContainer container = new RedisMessageListenerContainer();
         container.setConnectionFactory(connectionFactory);
         container.addMessageListener(
                 (message, pattern) -> cache.evictLocal(new String(message.getBody())),
                 new ChannelTopic(ApiKeyCache.INVALIDATE_CHANNEL));
+        // 路由表变更通知：别的实例通过管理接口改了路由
+        container.addMessageListener((message, pattern) -> routes.onNotice(new String(message.getBody())),
+                new ChannelTopic(com.sean.llm_gateway.provider.RouteRefresher.CHANNEL));
         return container;
     }
 }

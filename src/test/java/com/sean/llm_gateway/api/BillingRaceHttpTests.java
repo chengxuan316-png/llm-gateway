@@ -139,7 +139,7 @@ class BillingRaceHttpTests extends GatewayTestSupport {
         long database = jdbc.queryForObject("SELECT balance_micros FROM api_keys WHERE id = ?", Long.class, key.id());
         assertThat(toppedUp.get()).isPositive();
         assertThat(database).as("MySQL = start + top-ups - bills").isEqualTo(START + toppedUp.get() - billed);
-        assertThat(Long.parseLong(redis.opsForValue().get("gw:{k" + key.id() + "}:bal")))
+        assertThat(QuotaService.redisBalance(redis, key.id()))
                 .as("Redis = MySQL").isEqualTo(database);
     }
 
@@ -153,13 +153,13 @@ class BillingRaceHttpTests extends GatewayTestSupport {
             reconciler.reconcileOnce();
             Integer pending = jdbc.queryForObject(
                     "SELECT COUNT(*) FROM usage_logs WHERE key_id = ? AND redis_pending", Integer.class, keyId);
-            if (lag == 0 && pending == 0 && redis.hasKey("gw:{k" + keyId + "}:bal")) {
+            if (lag == 0 && pending == 0 && redis.hasKey(QuotaService.balanceKey(keyId))) {
                 Thread.sleep(500); // 写库线程每 100ms 一轮：确认没有新东西
                 if (meters.get("gateway.usage.journal.lag.bytes").gauge().value() == 0) {
                     return;
                 }
             }
-            if (!redis.hasKey("gw:{k" + keyId + "}:bal")) {
+            if (!redis.hasKey(QuotaService.balanceKey(keyId))) {
                 // 余额刚被删：发一个请求让它重建（这个请求自己也会记账，一起核对）
                 client.send(HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/v1/models")).GET().build(),
                         HttpResponse.BodyHandlers.discarding());

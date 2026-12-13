@@ -200,7 +200,7 @@ def ledgers(keys: List[dict]) -> List[dict]:
     for key in keys:
         spent, count = sql(f"SELECT COALESCE(SUM(cost_micros),0), COUNT(*) FROM usage_logs WHERE key_id = {key['id']}")[0]
         db = int(sql(f"SELECT balance_micros FROM api_keys WHERE id = {key['id']}")[0][0])
-        redis = redis_cli("GET", f"gw:{{k{key['id']}}}:bal")
+        redis = redis_cli("HGET", f"gw:{{k{key['id']}}}:acct", "b")
         rows.append({"key": key["id"], "start": key["start"], "spent": int(spent), "bills": int(count),
                      "db": db, "redis": int(redis) if redis else None})
     return rows
@@ -284,7 +284,7 @@ def exp_overdraft() -> None:
 
     async def watch_balance() -> None:
         while not stop:
-            value = await asyncio.to_thread(redis_cli, "GET", f"gw:{{k{key['id']}}}:bal")
+            value = await asyncio.to_thread(redis_cli, "HGET", f"gw:{{k{key['id']}}}:acct", "b")
             if value:
                 lowest[0] = min(lowest[0], int(value))
             await asyncio.sleep(0.02)

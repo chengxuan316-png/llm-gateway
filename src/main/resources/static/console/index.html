@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM Gateway 控制台</title>
+<style>
+  :root {
+    --bg: #E9EDF1; --panel: #FFFFFF; --ink: #16202B; --muted: #5B6774; --rule: #D3DAE1;
+    --ok: #127A5A; --warn: #B26B00; --fault: #B3261E; --act: #2F4FD8; --act-soft: #E6EBFB;
+    --radius-s: 4px; --radius-m: 8px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif; }
+  .num { font-variant-numeric: tabular-nums; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { border: 1px solid var(--rule); background: var(--panel); border-radius: var(--radius-s); padding: 5px 12px; cursor: pointer; }
+  button:hover { border-color: var(--act); }
+  button.primary { background: var(--act); border-color: var(--act); color: #fff; }
+  button.danger { color: var(--fault); }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible {
+    outline: 2px solid var(--act); outline-offset: 2px; }
+  input, select, textarea { border: 1px solid var(--rule); border-radius: var(--radius-s); padding: 5px 8px; background: #fff; }
+  textarea { width: 100%; min-height: 220px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+
+  /* 登录 */
+  #login { max-width: 360px; margin: 18vh auto; background: var(--panel); padding: 28px; border-radius: var(--radius-m); }
+  #login h1 { font-size: 20px; margin: 0 0 4px; }
+  #login p { color: var(--muted); margin: 0 0 18px; }
+  #login input { width: 100%; margin-bottom: 12px; }
+
+  /* 状态灯条：整页最显眼的东西，一眼看出这台实例现在好不好 */
+  .strip { display: flex; gap: 1px; background: var(--rule); border-bottom: 1px solid var(--rule); overflow-x: auto; }
+  .lamp { flex: 1 1 0; min-width: 150px; background: var(--panel); padding: 10px 16px 12px; position: relative; }
+  .lamp::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: var(--state, var(--rule)); }
+  .lamp .label { color: var(--muted); font-size: 12px; }
+  .lamp .value { font-size: 18px; font-weight: 600; color: var(--state, var(--ink)); }
+  .lamp .detail { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .s-ok { --state: var(--ok); } .s-warn { --state: var(--warn); } .s-fault { --state: var(--fault); }
+
+  .layout { display: grid; grid-template-columns: 180px 1fr; min-height: calc(100vh - 74px); }
+  nav { padding: 16px 0; border-right: 1px solid var(--rule); }
+  nav a { display: block; padding: 8px 20px; color: var(--ink); text-decoration: none; border-left: 3px solid transparent; }
+  nav a[aria-current="page"] { border-left-color: var(--act); background: var(--act-soft); font-weight: 600; }
+  nav .foot { padding: 16px 20px; color: var(--muted); font-size: 12px; }
+  nav .foot a { display: inline; padding: 0; border: 0; color: var(--act); }
+  main { padding: 20px 28px 48px; max-width: 1180px; min-width: 0; }
+  main h2 { font-size: 18px; margin: 0 0 4px; }
+  main .lead { color: var(--muted); margin: 0 0 18px; max-width: 70ch; }
+  .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
+  .bar .grow { flex: 1; }
+
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border-radius: var(--radius-m); overflow: hidden; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); font-size: 12px; background: #F5F7F9; }
+  tr:last-child td { border-bottom: 0; }
+  td.actions { white-space: nowrap; text-align: right; }
+  td.actions button + button { margin-left: 6px; }
+  .tag { display: inline-block; padding: 0 6px; border-radius: var(--radius-s); font-size: 12px; background: #EEF1F4; color: var(--muted); }
+  .tag.ok { background: #E3F2EC; color: var(--ok); } .tag.warn { background: #FBF0DD; color: var(--warn); }
+  .tag.fault { background: #F8E4E2; color: var(--fault); }
+
+  /* 权重：每个上游一条，条的长度就是它拿到的流量份额 */
+  .targets { display: grid; gap: 6px; min-width: 360px; }
+  .target { display: grid; grid-template-columns: 1fr 64px 120px; gap: 10px; align-items: center; }
+  .share { height: 6px; background: #EEF1F4; border-radius: 3px; overflow: hidden; margin-top: 3px; }
+  .share i { display: block; height: 100%; background: var(--act); transition: width .2s ease; }
+  .target input[type=number] { width: 64px; }
+  .meta { font-size: 12px; color: var(--muted); }
+
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .card { background: var(--panel); border-radius: var(--radius-m); padding: 14px 16px; }
+  .card h3 { margin: 0 0 8px; font-size: 14px; }
+  .meter { height: 8px; background: #EEF1F4; border-radius: 4px; overflow: hidden; margin: 6px 0 2px; }
+  .meter i { display: block; height: 100%; background: var(--ok); }
+  .meter i.high { background: var(--warn); } .meter i.full { background: var(--fault); }
+
+  dialog { border: 0; border-radius: var(--radius-m); padding: 22px; width: min(640px, 92vw); }
+  dialog::backdrop { background: rgba(22, 32, 43, .35); }
+  dialog h3 { margin: 0 0 12px; }
+  dialog .row { display: grid; grid-template-columns: 120px 1fr; gap: 8px 12px; align-items: center; margin-bottom: 10px; }
+  .secret { background: #F5F7F9; padding: 10px; border-radius: var(--radius-s); word-break: break-all;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  #toast { position: fixed; right: 20px; bottom: 20px; background: var(--ink); color: #fff; padding: 10px 14px;
+    border-radius: var(--radius-s); opacity: 0; transform: translateY(6px); transition: opacity .2s, transform .2s; max-width: 420px; }
+  #toast.show { opacity: 1; transform: none; }
+  #toast.error { background: var(--fault); }
+  .empty { color: var(--muted); padding: 24px; text-align: center; background: var(--panel); border-radius: var(--radius-m); }
+  @media (max-width: 760px) {
+    .layout { grid-template-columns: 1fr; }
+    nav { display: flex; overflow-x: auto; padding: 0; border-right: 0; border-bottom: 1px solid var(--rule); }
+    nav a { border-left: 0; border-bottom: 3px solid transparent; white-space: nowrap; }
+    nav a[aria-current="page"] { border-bottom-color: var(--act); }
+    nav .foot { display: none; }
+    main { padding: 16px; }
+    table { display: block; overflow-x: auto; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+
+<section id="login" hidden>
+  <h1>LLM Gateway 控制台</h1>
+  <p>输入管理口令（GATEWAY_ADMIN_TOKEN）。口令只存在这个标签页里，关掉就清除。</p>
+  <form id="login-form">
+    <input id="token" type="password" autocomplete="current-password" aria-label="管理口令" placeholder="管理口令" required>
+    <button class="primary" type="submit">进入</button>
+  </form>
+</section>
+
+<div id="app" hidden>
+  <div class="strip" id="strip" aria-live="polite"></div>
+  <div class="layout">
+    <nav aria-label="页面">
+      <a href="#overview">总览</a>
+      <a href="#models">模型路由</a>
+      <a href="#keys">虚拟 key</a>
+      <a href="#upstreams">上游</a>
+      <div class="foot"><span id="refreshed"></span><br><a href="#" id="logout">退出</a></div>
+    </nav>
+    <main id="view"></main>
+  </div>
+</div>
+
+<dialog id="dialog"></dialog>
+<div id="toast" role="status"></div>
+
+<script>
+(() => {
+  const $ = (sel, el = document) => el.querySelector(sel);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  let token = sessionStorage.getItem('gw-admin-token');
+
+  async function api(method, path, body) {
+    const res = await fetch(path, {
+      method, headers: { 'X-Admin-Token': token, 'Content-Type': 'application/json', 'X-Admin-User': 'console' },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    if (res.status === 401 || res.status === 403) { logout(); throw new Error('口令不对或者已经失效'); }
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : null;
+    if (!res.ok) throw new Error(data?.error?.message || `请求失败：HTTP ${res.status}`);
+    return data;
+  }
+
+  function toast(message, error = false) {
+    const t = $('#toast');
+    t.textContent = message; t.className = error ? 'show error' : 'show';
+    clearTimeout(t._timer); t._timer = setTimeout(() => t.className = '', 3200);
+  }
+  const fail = e => toast(e.message, true);
+
+  // ---------- 状态灯条 ----------
+  async function renderStrip() {
+    const o = await api('GET', '/admin/overview');
+    const open = o.upstreams.filter(u => u.state === 'OPEN').length;
+    const half = o.upstreams.filter(u => u.state === 'HALF_OPEN').length;
+    const lamps = [
+      ['Redis', o.redis === 'CLOSED' ? '正常' : o.redis === 'OPEN' ? '熔断' : '试探中',
+        o.redis === 'CLOSED' ? 'ok' : o.redis === 'OPEN' ? 'fault' : 'warn', '熔断器 ' + o.redis],
+      ['限流', o.degradation.degraded ? (o.degradation.recovering ? '恢复中' : '降级') : '全局',
+        o.degradation.degraded ? 'warn' : 'ok',
+        o.degradation.degraded ? `已降级 ${o.degradation.degradedForSeconds}s，本小时累计 ${o.degradation.degradedInWindowSeconds}s`
+                               : `本小时累计降级 ${o.degradation.degradedInWindowSeconds}s`],
+      ['计费', o.billing.acceptingMetered ? '接收中' : '已暂停', o.billing.acceptingMetered ? 'ok' : 'fault',
+        o.billing.blockReason || `待写库 ${fmtBytes(o.billing.journalLagBytes)}，最老 ${o.billing.backlogAgeSeconds}s`],
+      ['上游', open ? `${open} 个熔断` : half ? `${half} 个试探中` : '全部正常', open ? 'fault' : half ? 'warn' : 'ok',
+        `${o.upstreams.length} 个有流量记录`],
+      ['并发', `${o.bulkhead.global.active} / ${o.bulkhead.global.limit}`,
+        !o.bulkhead.enabled ? 'warn' : o.bulkhead.global.active >= o.bulkhead.global.limit ? 'fault'
+          : o.bulkhead.global.active > o.bulkhead.global.limit * .8 ? 'warn' : 'ok',
+        o.bulkhead.enabled ? `排队 ${o.bulkhead.global.waiting}，每个 key 上限 ${o.bulkhead.perKeyLimit}` : '舱壁已关闭'],
+      ['路由表', 'v' + o.routingVersion, 'ok', `${o.models} 个模型，集群 ${o.instances} 个实例`]
+    ];
+    $('#strip').innerHTML = lamps.map(([label, value, state, detail]) =>
+      `<div class="lamp s-${state}"><div class="label">${label}</div><div class="value num">${esc(value)}</div>
+       <div class="detail" title="${esc(detail)}">${esc(detail)}</div></div>`).join('');
+    $('#refreshed').textContent = '更新于 ' + new Date().toLocaleTimeString();
+    return o;
+  }
+  const fmtBytes = b => b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`;
+
+  // ---------- 总览 ----------
+  async function overview(view) {
+    const o = await renderStrip();
+    const usage = (u, name) => {
+      const pct = u.limit ? Math.round(100 * u.active / u.limit) : 0;
+      return `<div class="card"><h3>${esc(name)}</h3>
+        <div class="num">${u.active} / ${u.limit} 在途${u.waiting ? `，${u.waiting} 排队` : ''}</div>
+        <div class="meter"><i class="${pct >= 100 ? 'full' : pct > 80 ? 'high' : ''}" style="width:${Math.min(pct, 100)}%"></i></div>
+        <div class="meta">${pct}%</div></div>`;
+    };
+    const circuit = s => s === 'CLOSED' ? '<span class="tag ok">正常</span>' : s === 'OPEN'
+      ? '<span class="tag fault">熔断</span>' : '<span class="tag warn">试探中</span>';
+    view.innerHTML = `<h2>总览</h2>
+      <p class="lead">这台实例此刻的状态。看趋势用 Grafana；这里每 5 秒刷新一次。</p>
+      <div class="cards">
+        <div class="card"><h3>账单写库</h3>
+          <div>${o.billing.acceptingMetered ? '计费请求正常接收' : '<span class="tag fault">计费请求已暂停</span>'}</div>
+          <div class="meta num">本地日志待写 ${fmtBytes(o.billing.journalLagBytes)}，最老一条 ${o.billing.backlogAgeSeconds} 秒</div>
+          ${o.billing.blockReason ? `<div class="meta">${esc(o.billing.blockReason)}</div>` : ''}</div>
+        <div class="card"><h3>Redis 与降级</h3>
+          <div>${circuit(o.redis)} ${o.degradation.degraded ? (o.degradation.recovering ? '恢复中（要连续 30 秒健康）'
+            : `降级中，已 ${o.degradation.degradedForSeconds} 秒`) : '全局限流'}</div>
+          <div class="meta num">本小时累计降级 ${o.degradation.degradedInWindowSeconds} 秒，超过 120 秒暂停计费 key</div></div>
+      </div>
+      <h3>并发占用（舱壁）</h3>
+      <div class="cards">${usage(o.bulkhead.global, '整个实例')}
+        ${Object.entries(o.bulkhead.providers).map(([n, u]) => usage(u, '上游 ' + n)).join('')}</div>
+      <h3>上游熔断器</h3>
+      ${o.upstreams.length ? `<table><thead><tr><th>上游</th><th>状态</th><th>最近调用</th></tr></thead><tbody>
+        ${o.upstreams.map(u => `<tr><td>${esc(u.provider)}</td><td>${circuit(u.state)}</td>
+          <td class="num">${u.bufferedCalls} 次，失败 ${u.failedCalls}${u.failureRate >= 0 ? `（${u.failureRate.toFixed(1)}%）` : ''}</td></tr>`).join('')}
+        </tbody></table>` : '<div class="empty">还没有请求打到任何上游</div>'}`;
+  }
+
+  // ---------- 模型路由 ----------
+  async function models(view) {
+    const data = await api('GET', '/admin/models');
+    const circuitTag = c => `<span class="tag ${c === 'CLOSED' ? 'ok' : c === 'OPEN' ? 'fault' : 'warn'}">${
+      c === 'CLOSED' ? '正常' : c === 'OPEN' ? '熔断' : '试探中'}</span>`;
+    const rows = data.models.map(m => {
+      const total = m.targets.reduce((s, t) => s + t.weight, 0) || 1;
+      return `<tr data-model="${esc(m.name)}">
+        <td><strong>${esc(m.name)}</strong><div class="meta">${m.source === 'database' ? '后台修改' : '配置文件'} ·
+          ${m.strategy === 'latency' ? '按延迟' : '按权重'}</div></td>
+        <td><div class="targets">${m.targets.map(t => `
+          <div class="target" data-provider="${esc(t.provider)}">
+            <div>${esc(t.provider)} <span class="meta">${esc(t.upstreamModel)}</span> ${circuitTag(t.circuit)}
+              <div class="share"><i style="width:${Math.round(100 * t.weight / total)}%"></i></div></div>
+            <input type="number" min="0" max="1000" value="${t.weight}" aria-label="${esc(t.provider)} 的权重">
+            <span class="meta num">${t.weight === 0 ? '只做备用' : Math.round(100 * t.weight / total) + '% 流量'}${
+              t.latencyMs != null ? `<br>${Math.round(t.latencyMs)} ms` : ''}</span>
+          </div>`).join('')}</div></td>
+        <td class="actions">
+          <button data-act="weights">保存权重</button>
+          <button data-act="edit">编辑</button>
+          <button data-act="history">历史</button>
+          <button data-act="disable" class="danger">下线</button>
+          ${m.source === 'database' ? '<button data-act="delete">恢复配置文件</button>' : ''}
+        </td></tr>`;
+    }).join('');
+    view.innerHTML = `<h2>模型路由</h2>
+      <p class="lead">改完立即在所有实例生效，不用重启。权重为 0 的上游平时不接流量，只在别的都失败时顶上。
+        上游的地址和密钥只能在配置文件里改。</p>
+      <div class="bar"><span class="grow meta">路由表 v${data.version}${data.unavailable.length ? '，不可用：' + esc(data.unavailable.join('、')) : ''}</span>
+        <button class="primary" id="add-model">新增模型</button></div>
+      <table><thead><tr><th>模型</th><th>上游和权重</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+
+    // 改权重时实时更新流量份额，保存前就能看到效果
+    view.querySelectorAll('tr[data-model]').forEach(tr => {
+      tr.querySelectorAll('input[type=number]').forEach(input => input.addEventListener('input', () => {
+        const targets = [...tr.querySelectorAll('.target')];
+        const weights = targets.map(t => Math.max(0, Number($('input', t).value) || 0));
+        const total = weights.reduce((a, b) => a + b, 0) || 1;
+        targets.forEach((t, i) => {
+          $('.share i', t).style.width = Math.round(100 * weights[i] / total) + '%';
+          $('.meta.num', t).firstChild.textContent = weights[i] === 0 ? '只做备用' : Math.round(100 * weights[i] / total) + '% 流量';
+        });
+      }));
+    });
+    view.onclick = async e => {
+      const button = e.target.closest('button');
+      if (!button) return;
+      if (button.id === 'add-model') return editModel(null, data.providers);
+      const name = button.closest('tr').dataset.model;
+      try {
+        if (button.dataset.act === 'weights') {
+          const weights = {};
+          button.closest('tr').querySelectorAll('.target').forEach(t => weights[t.dataset.provider] = Number($('input', t).value));
+          const r = await api('PUT', `/admin/models/${encodeURIComponent(name)}/weights`, weights);
+          toast(`已保存，路由表 v${r.version}`);
+        } else if (button.dataset.act === 'edit') {
+          return editModel(name, data.providers, data.models.find(m => m.name === name));
+        } else if (button.dataset.act === 'history') {
+          return history(name);
+        } else if (button.dataset.act === 'disable') {
+          if (!confirm(`下线 ${name}？客户端会收到"模型不存在"。可以在历史里回滚。`)) return;
+          await api('POST', `/admin/models/${encodeURIComponent(name)}/disable`);
+          toast(`${name} 已下线`);
+        } else if (button.dataset.act === 'delete') {
+          await api('DELETE', `/admin/models/${encodeURIComponent(name)}`);
+          toast(`${name} 已恢复为配置文件里的版本`);
+        }
+        route();
+      } catch (err) { fail(err); }
+    };
+  }
+
+  function editModel(name, providers, current) {
+    const spec = current ? {
+      targets: current.targets.map(t => ({ provider: t.provider, upstreamModel: t.upstreamModel, weight: t.weight })),
+      inputPrice: current.inputPrice, outputPrice: current.outputPrice, strategy: current.strategy
+    } : { targets: [{ provider: providers[0], upstreamModel: '', weight: 1 }], inputPrice: 0, outputPrice: 0, strategy: 'weighted' };
+    const d = $('#dialog');
+    d.innerHTML = `<form method="dialog"><h3>${name ? '编辑 ' + esc(name) : '新增模型'}</h3>
+      ${name ? '' : '<div class="row"><label for="m-name">对外模型名</label><input id="m-name" required pattern="[A-Za-z0-9._-]+"></div>'}
+      <p class="meta">和配置文件 gateway.models.&lt;名字&gt; 同样的结构。可用的上游：${providers.map(esc).join('、')}。
+        单价是美元 / 每百万 token；strategy 是 weighted 或 latency。保存前会校验，不合法不会写进去。</p>
+      <textarea id="m-spec" aria-label="路由配置（JSON）">${esc(JSON.stringify(spec, null, 2))}</textarea>
+      <div class="bar" style="margin-top:12px"><span class="grow"></span>
+        <button value="cancel" formnovalidate>取消</button><button class="primary" value="save">保存</button></div></form>`;
+    d.showModal();
+    d.onclose = async () => {
+      if (d.returnValue !== 'save') return;
+      const model = name || $('#m-name', d).value.trim();
+      try {
+        const r = await api('PUT', `/admin/models/${encodeURIComponent(model)}`, JSON.parse($('#m-spec', d).value));
+        toast(`${model} 已保存，路由表 v${r.version}`);
+        route();
+      } catch (err) { fail(err instanceof SyntaxError ? new Error('JSON 格式不对：' + err.message) : err); }
+    };
+  }
+
+  async function history(name) {
+    const rows = await api('GET', `/admin/models/${encodeURIComponent(name)}/history`);
+    const label = { PUT: '修改', DISABLE: '下线', DELETE: '恢复配置文件', ROLLBACK: '回滚' };
+    const d = $('#dialog');
+    d.innerHTML = `<h3>${esc(name)} 的修改历史</h3>${rows.length ? `<table><thead><tr><th>版本</th><th>操作</th><th>谁</th><th>时间</th><th></th></tr></thead><tbody>
+      ${rows.map(r => `<tr><td class="num">v${r.version}</td><td>${label[r.action] || r.action}</td><td>${esc(r.updatedBy || '')}</td>
+        <td class="num">${new Date(r.changedAt).toLocaleString('zh-CN', { hour12: false })}</td>
+        <td class="actions"><button data-version="${r.version}">回滚到这里</button></td></tr>`).join('')}</tbody></table>`
+      : '<div class="empty">还没有通过后台改过，用的是配置文件</div>'}
+      <div class="bar" style="margin-top:12px"><span class="grow"></span><button id="close">关闭</button></div>`;
+    d.showModal();
+    d.onclose = null;
+    d.onclick = async e => {
+      if (e.target.id === 'close') return d.close();
+      const v = e.target.dataset?.version;
+      if (!v) return;
+      try {
+        const r = await api('POST', `/admin/models/${encodeURIComponent(name)}/rollback`, { version: Number(v) });
+        d.close(); toast(`已回滚到 v${v}，路由表 v${r.version}`); route();
+      } catch (err) { fail(err); }
+    };
+  }
+
+  // ---------- 虚拟 key ----------
+  async function keys(view) {
+    const all = await api('GET', '/admin/keys');
+    const filter = keys.filter || (keys.filter = { text: '', activeOnly: true });
+    const list = all.filter(k => (!filter.activeOnly || k.status === 'ACTIVE')
+      && (!filter.text || k.name.toLowerCase().includes(filter.text.toLowerCase()) || k.prefix.includes(filter.text)))
+      .sort((a, b) => b.id - a.id);
+    const shown = list.slice(0, 100);
+    view.innerHTML = `<h2>虚拟 key</h2>
+      <p class="lead">余额为空表示不计费。明文 key 只在创建时显示一次。</p>
+      <div class="bar"><input id="k-filter" type="search" placeholder="按名字或前缀筛选" aria-label="筛选 key" value="${esc(filter.text)}">
+        <label><input id="k-active" type="checkbox" ${filter.activeOnly ? 'checked' : ''}> 只看启用的</label>
+        <span class="grow meta">${list.length} 个${list.length > shown.length ? `，显示最新的 ${shown.length} 个` : ''}（共 ${all.length}）</span>
+        <button class="primary" id="add-key">创建 key</button></div>
+      ${shown.length ? `<table><thead><tr><th>名字</th><th>状态</th><th>RPM / TPM</th><th>余额（美元）</th><th>创建</th><th></th></tr></thead><tbody>
+      ${shown.map(k => `<tr data-id="${k.id}"><td><strong>${esc(k.name)}</strong><div class="meta">${esc(k.prefix)}…</div></td>
+        <td><span class="tag ${k.status === 'ACTIVE' ? 'ok' : 'fault'}">${k.status === 'ACTIVE' ? '启用' : '已禁用'}</span></td>
+        <td class="num">${k.rpmLimit ?? '不限'} / ${k.tpmLimit ?? '不限'}</td>
+        <td class="num">${k.balanceUsd ?? '不计费'}</td>
+        <td class="num meta">${esc((k.createdAt || '').replace('T', ' ').slice(0, 16))}</td>
+        <td class="actions"><button data-act="usage">用量</button><button data-act="limits">限额</button>
+          ${k.balanceUsd != null ? '<button data-act="topup">充值</button>' : ''}
+          ${k.status === 'ACTIVE' ? '<button data-act="disable" class="danger">禁用</button>' : ''}</td></tr>`).join('')}</tbody></table>`
+      : `<div class="empty">${all.length ? '没有符合条件的 key' : '还没有 key。创建一个，调用方就能用了。'}</div>`}`;
+    const refilter = () => { filter.text = $('#k-filter').value.trim(); filter.activeOnly = $('#k-active').checked; keys(view).then(() => {
+      const f = $('#k-filter'); if (document.activeElement !== $('#k-active')) { f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
+    }).catch(fail); };
+    let typing;
+    $('#k-filter').oninput = () => { clearTimeout(typing); typing = setTimeout(refilter, 250); };
+    $('#k-active').onchange = refilter;
+    view.onclick = async e => {
+      const button = e.target.closest('button');
+      if (!button) return;
+      if (button.id === 'add-key') return createKey();
+      const id = button.closest('tr').dataset.id;
+      const key = list.find(k => String(k.id) === id);
+      try {
+        if (button.dataset.act === 'disable') {
+          if (!confirm(`禁用 ${key.name}？用它的请求会立刻被拒绝（各实例 200ms 内生效）。`)) return;
+          await api('POST', `/admin/keys/${id}/disable`); toast(`${key.name} 已禁用`);
+        } else if (button.dataset.act === 'topup') {
+          const amount = prompt(`给 ${key.name} 充值多少美元？`, '10');
+          if (!amount) return;
+          const r = await api('POST', `/admin/keys/${id}/topup`, { amountUsd: Number(amount) });
+          toast(`已充值，余额 ${r.balanceUsd} 美元`);
+        } else if (button.dataset.act === 'limits') {
+          const rpm = prompt('每分钟请求数上限（留空不限）', key.rpmLimit ?? '');
+          if (rpm === null) return;
+          const tpm = prompt('每分钟 token 数上限（留空不限）', key.tpmLimit ?? '');
+          if (tpm === null) return;
+          await api('PUT', `/admin/keys/${id}/limits`, { rpmLimit: rpm === '' ? null : Number(rpm), tpmLimit: tpm === '' ? null : Number(tpm) });
+          toast('限额已更新');
+        } else if (button.dataset.act === 'usage') {
+          return usage(key);
+        }
+        route();
+      } catch (err) { fail(err); }
+    };
+  }
+
+  function createKey() {
+    const d = $('#dialog');
+    d.innerHTML = `<form method="dialog"><h3>创建 key</h3>
+      <div class="row"><label for="k-name">名字</label><input id="k-name" required placeholder="比如 travel-web"></div>
+      <div class="row"><label for="k-rpm">RPM 上限</label><input id="k-rpm" type="number" min="1" placeholder="不限"></div>
+      <div class="row"><label for="k-tpm">TPM 上限</label><input id="k-tpm" type="number" min="1" placeholder="不限"></div>
+      <div class="row"><label for="k-bal">初始余额（美元）</label><input id="k-bal" type="number" min="0" step="0.01" placeholder="不计费"></div>
+      <div class="bar"><span class="grow"></span><button value="cancel" formnovalidate>取消</button><button class="primary" value="save">创建</button></div></form>`;
+    d.showModal();
+    d.onclick = null;
+    d.onclose = async () => {
+      if (d.returnValue !== 'save') return;
+      const num = id => $(id, d).value === '' ? null : Number($(id, d).value);
+      try {
+        const k = await api('POST', '/admin/keys', { name: $('#k-name', d).value.trim(), rpmLimit: num('#k-rpm'),
+          tpmLimit: num('#k-tpm'), balanceUsd: num('#k-bal') });
+        d.innerHTML = `<h3>${esc(k.name)} 已创建</h3><p>这是唯一一次显示明文 key，现在复制保存：</p>
+          <div class="secret">${esc(k.key)}</div>
+          <div class="bar" style="margin-top:12px"><span class="grow"></span><button id="copy">复制</button><button id="close" class="primary">我已保存</button></div>`;
+        d.onclose = null;
+        d.showModal();
+        d.onclick = async e => {
+          if (e.target.id === 'copy') { await navigator.clipboard.writeText(k.key); toast('已复制'); }
+          if (e.target.id === 'close') { d.close(); route(); }
+        };
+      } catch (err) { fail(err); }
+    };
+  }
+
+  async function usage(key) {
+    const u = await api('GET', `/admin/keys/${key.id}/usage?limit=15&minutes=60`);
+    const d = $('#dialog');
+    d.onclose = null;
+    d.innerHTML = `<h3>${esc(key.name)} 的用量</h3>
+      <div class="cards"><div class="card"><h3>累计</h3><div class="num">${u.requests} 次请求</div>
+        <div class="meta num">输入 ${u.promptTokens} / 输出 ${u.completionTokens} token，${u.costUsd} 美元</div></div>
+      <div class="card"><h3>最近 60 分钟按来源</h3>${(u.byClient.clients || []).map(c =>
+        `<div class="num">${esc(c.client || '未标注')}：${c.requests} 次</div>`).join('') || '<div class="meta">没有请求</div>'}</div></div>
+      <table><thead><tr><th>时间</th><th>模型</th><th>状态</th><th>token</th><th>费用（微美元）</th></tr></thead><tbody>
+      ${(u.recent || []).map(r => `<tr><td class="num meta">${esc(String(r.created_at || '').replace('T', ' ').slice(5, 19))}</td>
+        <td>${esc(r.model)}</td><td>${esc(r.outcome)}</td><td class="num">${r.prompt_tokens} / ${r.completion_tokens}</td>
+        <td class="num">${r.cost_micros}${r.redis_pending ? ' <span class="tag warn">待对账</span>' : ''}</td></tr>`).join('')}</tbody></table>
+      <div class="bar" style="margin-top:12px"><span class="grow"></span><button id="close">关闭</button></div>`;
+    d.showModal();
+    d.onclick = e => { if (e.target.id === 'close') d.close(); };
+  }
+
+  // ---------- 上游 ----------
+  async function upstreams(view) {
+    const data = await api('GET', '/admin/upstreams');
+    view.innerHTML = `<h2>上游</h2>
+      <p class="lead">每个上游一个熔断器：最近一段调用的失败率超过门槛就熔断，之后放少量请求试探。确认上游已经恢复，可以手动重置，不用等。</p>
+      ${data.upstreams.length ? `<table><thead><tr><th>上游</th><th>状态</th><th>失败率</th><th>最近调用</th><th></th></tr></thead><tbody>
+      ${data.upstreams.map(u => `<tr data-name="${esc(u.provider)}"><td><strong>${esc(u.provider)}</strong></td>
+        <td><span class="tag ${u.state === 'CLOSED' ? 'ok' : u.state === 'OPEN' ? 'fault' : 'warn'}">${esc(u.state)}</span></td>
+        <td class="num">${u.failureRate < 0 ? '样本不够' : u.failureRate.toFixed(1) + '%'}</td>
+        <td class="num">${u.bufferedCalls} 次，失败 ${u.failedCalls}</td>
+        <td class="actions">${u.state !== 'CLOSED' ? '<button data-act="reset">重置</button>' : ''}</td></tr>`).join('')}</tbody></table>`
+      : '<div class="empty">还没有请求打到任何上游</div>'}
+      <p class="meta" style="margin-top:12px">Redis 熔断器：${esc(data.redis)}</p>`;
+    view.onclick = async e => {
+      const button = e.target.closest('button[data-act=reset]');
+      if (!button) return;
+      const name = button.closest('tr').dataset.name;
+      try { await api('POST', `/admin/upstreams/${encodeURIComponent(name)}/reset`); toast(`${name} 已重置`); route(); }
+      catch (err) { fail(err); }
+    };
+  }
+
+  // ---------- 路由（页面之间） ----------
+  const pages = { overview, models, keys, upstreams };
+  async function route() {
+    const page = (location.hash || '#overview').slice(1);
+    document.querySelectorAll('nav a[href^="#"]').forEach(a => {
+      if (a.getAttribute('href') === '#' + page) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    });
+    try {
+      await (pages[page] || overview)($('#view'));
+      if (page !== 'overview') renderStrip().catch(() => {});
+    } catch (err) { fail(err); }
+  }
+
+  function logout() {
+    sessionStorage.removeItem('gw-admin-token'); token = null;
+    $('#app').hidden = true; $('#login').hidden = false;
+  }
+  $('#logout').onclick = e => { e.preventDefault(); logout(); };
+  $('#login-form').onsubmit = async e => {
+    e.preventDefault();
+    token = $('#token').value.trim();
+    try {
+      await api('GET', '/admin/overview');
+      sessionStorage.setItem('gw-admin-token', token);
+      start();
+    } catch (err) { fail(err); }
+  };
+
+  let timer;
+  function start() {
+    $('#login').hidden = true; $('#app').hidden = false;
+    route();
+    clearInterval(timer);
+    // 只自动刷新状态灯条和总览；别的页面在编辑，自动刷新会冲掉没保存的输入
+    timer = setInterval(() => {
+      if ((location.hash || '#overview') === '#overview') overview($('#view')).catch(() => {});
+      else renderStrip().catch(() => {});
+    }, 5000);
+  }
+  window.addEventListener('hashchange', route);
+  if (token) start(); else $('#login').hidden = false;
+})();
+</script>
+</body>
+</html>

@@ -144,14 +144,18 @@ public class UsageLogWriter {
 
     @Autowired
     public UsageLogWriter(UsageLogRepository repository, GatewayProperties properties, MeterRegistry meters,
-                          JsonMapper json) {
+                          JsonMapper json, org.springframework.beans.factory.ObjectProvider<UsageSink> sinks) {
         this(repository, json, meters, Path.of(properties.quota().usageJournalDir()),
                 properties.quota().usageJournalSegmentSize().toBytes(),
                 properties.quota().usageJournalFsyncInterval(),
                 properties.quota().usageBatchSize(), properties.quota().usageFlushInterval(),
                 Path.of(properties.quota().usageLegacySpillDir()), properties.quota().usageSettleGrace(),
                 properties.quota().billingProbeInterval(), properties.journal());
+        this.sink = sinks.getIfAvailable();
     }
+
+    /** 账单交给谁：null 表示直接写 MySQL（默认）；配置了 Kafka 就交给 Kafka（见 UsageSink） */
+    private UsageSink sink;
 
     UsageLogWriter(UsageLogRepository repository, JsonMapper json, MeterRegistry meters, Path journalDir,
                    long segmentBytes, Duration fsyncInterval, int batchSize, Duration idlePoll, Path legacySpillDir) {
@@ -361,10 +365,10 @@ public class UsageLogWriter {
      * 为什么现在不能接计费请求（null 表示可以）。除了"账单哪里都存不进去"（{@link #pauseMetered}，要探测才恢复），
      * STRICT 模式下还有两种持续性的条件，条件消失就自动恢复：
      *   - 日志所在磁盘用到了临界值：再写下去日志会写不进去；
-     *   - 最老一条没写进数据库的记录等得太久：数据库长时间不可用。积压时间有上限，
-     *     Redis "已结算"标记的兜底过期时间（30 天）才一定比任何一条待入库记录活得久，对账的幂等才有保证。
+     *   - 最老一条没写进数据库的记录等得太久：数据库长时间不可用，越来越多的钱只记在本机磁盘上，
+     *     这台机器出事就丢。暂停新的计费请求，限制风险敞口。
      */
-    String blockReason() {
+    public String blockReason() {
         if (meteredPaused) {
             return "usage records cannot be stored anywhere";
         }
@@ -380,7 +384,7 @@ public class UsageLogWriter {
         return null;
     }
 
-    double backlogAgeSeconds() {
+    public double backlogAgeSeconds() {
         LocalDateTime since = backlogSince;
         return since == null ? 0 : Math.max(0, Duration.between(since, LocalDateTime.now()).toMillis() / 1000.0);
     }
@@ -444,8 +448,12 @@ public class UsageLogWriter {
                     continue;
                 }
                 try {
-                    UsageLogRepository.Saved saved = repository.saveBatch(batch.records(), batch.settledEarlier());
-                    onSettledInDatabase.accept(saved.settledNow());
+                    if (sink == null) {
+                        UsageLogRepository.Saved saved = repository.saveBatch(batch.records(), batch.settledEarlier());
+                        onSettledInDatabase.accept(saved.settledNow());
+                    } else {
+                        sink.write(batch.records(), batch.settledEarlier()); // 消费者写库之后再清 Redis 标记
+                    }
                 } catch (RuntimeException e) {
                     // 数据库不可用：记录还在日志里，什么都不会丢，等一会儿从同一个位置重试
                     log.warn("failed to write {} usage records, retrying in {}ms ({} bytes waiting in the journal): {}",
@@ -732,7 +740,7 @@ public class UsageLogWriter {
     }
 
     /** 还没写进数据库的字节数（日志积压）。 */
-    long lagBytes() {
+    public long lagBytes() {
         try {
             Position at = position;
             long total = 0;

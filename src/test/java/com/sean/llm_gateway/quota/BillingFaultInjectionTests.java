@@ -431,6 +431,62 @@ class BillingFaultInjectionTests {
         assertConsistentWithTopUps(240, toppedUp.get());
     }
 
+    // ------------------------------------------------------------ 进程崩溃 + 结算标记丢失
+
+    // 结算成功、结果行还没写进日志进程就死了：账单只能按待对账入库，对账靠 Redis 里的标记判断扣过没有。
+    // 改之前标记是单独一个带过期时间的 key，可以单独过期、被淘汰，余额却还在，对账以为没扣过、再扣一次
+    // （Redis 比 MySQL 少 50）。现在标记是账户 hash 里的一个字段，和余额同生共死：下面是它真实可能丢失的三种方式
+
+    @Test
+    void crashAfterSettlingThenRedisLosesAllItsData() throws Exception {
+        QuotaService.Allowed a = crashAfterSettling();
+        redis.getConnectionFactory().getConnection().serverCommands().flushAll(); // 标记和余额一起没了
+        restartAndRecover();
+        admit();                                  // 重建：账单入库晚于重建、版本落后，对账扣在新余额上
+        quota.releaseExpired(System.currentTimeMillis() + Duration.ofMinutes(16).toMillis());
+        reconciler.reconcileOnce();
+        assertConsistent(1);                      // 第二次准入只是触发重建，预扣已退回，不产生账单
+        assertThat(a).isNotNull();
+    }
+
+    @Test
+    void crashAfterSettlingThenATopUpDropsTheAccount() throws Exception {
+        crashAfterSettling();
+        apiKeyService.topUp(key.id(), 500);       // 删掉账户（连同标记），下次重建
+        restartAndRecover();
+        admit();
+        quota.releaseExpired(System.currentTimeMillis() + Duration.ofMinutes(16).toMillis());
+        reconciler.reconcileOnce();
+        assertConsistentWithTopUps(1, 500);
+    }
+
+    @Test
+    void theMarkerCannotExpireOrBeEvictedOnItsOwn() throws Exception {
+        QuotaService.Allowed a = crashAfterSettling();
+        String account = QuotaService.balanceKey(key.id());
+        // 标记是账户 hash 的字段，不是单独的 key：没有自己的过期时间，也不会被单独淘汰
+        assertThat(redis.opsForHash().hasKey(account, "s:" + a.admission().requestId())).isTrue();
+        assertThat(redis.getExpire(account)).as("the account never expires").isEqualTo(-1L);
+        assertThat(redis.keys("gw:{k" + key.id() + "}:rec:*")).as("no separate marker keys").isEmpty();
+        restartAndRecover();
+        assertConsistent(1);
+    }
+
+    /** 结算成功之后、结果行写进日志之前进程被强杀 */
+    private QuotaService.Allowed crashAfterSettling() throws Exception {
+        UsageLogWriter writer = start();
+        UsageSettlement settlement = new UsageSettlement(writer, quota, true, Duration.ofMillis(150));
+        settlement.crashpoint = crashAt(UsageSettlement.Stage.SETTLED);
+        QuotaService.Allowed a = admit();
+        try {
+            settlement.complete(usage(a), a, 150, COST);
+            throw new AssertionError("expected a crash");
+        } catch (UsageLogWriter.SimulatedCrash crashed) {
+            writer.crashForTest();
+        }
+        return a;
+    }
+
     // ------------------------------------------------------------ 持久化级别、标记过期
 
     @Test
@@ -462,13 +518,14 @@ class BillingFaultInjectionTests {
     }
 
     @Test
-    void anExpiredMarkerDoesNotCauseASecondChargeWhenTheBillFinallyArrives() throws Exception {
-        // Redis 已结算 → 数据库长时间不可用 → 账单在日志里积压 → "已结算"标记过期 → 数据库恢复
+    void aLostMarkerDoesNotCauseASecondChargeWhenTheBillFinallyArrives() throws Exception {
+        // Redis 已结算 → 数据库长时间不可用 → 账单在日志里积压 → "已结算"标记没了（现在不会单独过期，
+        // 这里模拟有人手工删了这个字段）→ 数据库恢复
         UsageLogWriter writer = start();
         repository.down = true;
         QuotaService.Allowed a = admit();
         complete(writer, quota, a, true);
-        redis.delete("gw:{k" + key.id() + "}:rec:" + a.admission().requestId()); // 标记过期
+        redis.opsForHash().delete(QuotaService.balanceKey(key.id()), "s:" + a.admission().requestId()); // 标记没了
         repository.down = false;
         recover(writer);
         // 账单自己带着"扣在哪个版本上"：版本没变，就不需要对账，用不到标记
@@ -670,7 +727,7 @@ class BillingFaultInjectionTests {
     }
 
     private long redisBalance() {
-        return Long.parseLong(redis.opsForValue().get(QuotaService.balanceKey(key.id())));
+        return QuotaService.redisBalance(redis, key.id());
     }
 
     private static void await(BooleanSupplier condition) throws InterruptedException {

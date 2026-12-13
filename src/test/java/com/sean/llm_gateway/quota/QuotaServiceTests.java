@@ -197,7 +197,7 @@ class QuotaServiceTests {
     org.springframework.data.redis.core.StringRedisTemplate redis;
 
     private long balance(long keyId) {
-        return Long.parseLong(redis.opsForValue().get(QuotaService.balanceKey(keyId)));
+        return QuotaService.redisBalance(redis, keyId);
     }
 
     @Test

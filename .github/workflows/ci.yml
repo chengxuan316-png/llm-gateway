@@ -1,0 +1,163 @@
+# 每次 push 和 Pull Request：
+#   test   编译 → 单元测试和 Testcontainers 集成测试 → JaCoCo 覆盖率（低于门槛就失败）→ 测试报告
+#   image  构建 Docker 镜像 → 真的跑起来（连 MySQL、Redis、mock 上游）→ 健康检查 → 冒烟请求 → 正常停止
+#   agent  跨项目端到端：行程规划项目的 AI 助手 → 这个网关 → 主上游故障、备用上游接手，检查切换、工具执行和计费
+#          （行程规划仓库是私有的：在仓库 Settings → Secrets 里加 TRAVEL_PLANNER_TOKEN，一个只读那个仓库的
+#          fine-grained token；没配就跳过这个任务，不算失败）
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  checks: write          # 测试报告写成 check run，失败的用例直接标在 PR 上
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      # Testcontainers 用 GitHub 托管机器上自带的 Docker 起 MySQL 和 Redis。
+      # verify 包含 jacoco:check：总行覆盖率 < 85%、分支 < 70%、计费核心（quota 包）行覆盖率 < 87% 都会失败（门槛在 pom.xml）
+      - name: Build, test, coverage gate
+        run: ./mvnw -B verify
+
+      - name: Coverage summary
+        if: always()
+        run: |
+          if [ -f target/site/jacoco/jacoco.csv ]; then
+            awk -F, 'NR>1 {lm+=$8; lc+=$9; bm+=$6; bc+=$7}
+              NR>1 && $2=="com.sean.llm_gateway.quota" {qlm+=$8; qlc+=$9; qbm+=$6; qbc+=$7}
+              END {
+                printf "### Coverage\n\n| | lines | branches | gate |\n|---|---|---|---|\n"
+                printf "| whole project | %.1f%% | %.1f%% | lines 85%%, branches 70%% |\n", 100*lc/(lm+lc), 100*bc/(bm+bc)
+                printf "| billing core (quota) | %.1f%% | %.1f%% | lines 87%% |\n", 100*qlc/(qlm+qlc), 100*qbc/(qbm+qbc)
+              }' target/site/jacoco/jacoco.csv >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Test report
+        if: always()
+        uses: mikepenz/action-junit-report@v5
+        with:
+          report_paths: target/surefire-reports/TEST-*.xml
+          check_name: JUnit
+          # 来自 fork 的 PR 拿到的 token 是只读的，建不了 check run：只在日志里标注失败的用例，不让这一步自己报错
+          annotate_only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            target/surefire-reports/
+            target/site/jacoco/
+
+  image:
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the gateway image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true       # 加载到本机 Docker，下一步要跑它
+          tags: llm-gateway:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # mock 上游是单文件 Java 程序，在宿主机上跑
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # 启动验证：健康检查 UP、非 root、计费请求（流式和非流式）、账单入库、两本账一致、docker stop 正常退出
+      - name: Start the image and smoke-test it
+        run: bash ci/smoke-image.sh llm-gateway:${{ github.sha }}
+
+  agent:
+    name: Cross-project agent e2e
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 20
+    env:
+      HAS_TOKEN: ${{ secrets.TRAVEL_PLANNER_TOKEN != '' }}
+    steps:
+      - name: Skip when the travel planner repo is not reachable
+        if: env.HAS_TOKEN != 'true'
+        run: echo "::notice::TRAVEL_PLANNER_TOKEN is not set (or this is a fork PR); skipping the cross-project e2e"
+
+      - uses: actions/checkout@v4
+        if: env.HAS_TOKEN == 'true'
+
+      # 行程规划项目（另一个仓库）：它的 AI 助手通过这个网关调模型
+      - uses: actions/checkout@v4
+        if: env.HAS_TOKEN == 'true'
+        with:
+          repository: ${{ vars.TRAVEL_PLANNER_REPO || 'chengxuan316-png/smart-travel-itinerary-planner' }}
+          ref: ${{ vars.TRAVEL_PLANNER_REF || 'main' }}
+          token: ${{ secrets.TRAVEL_PLANNER_TOKEN }}
+          path: travel
+
+      - uses: actions/setup-java@v4
+        if: env.HAS_TOKEN == 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - uses: actions/setup-python@v5
+        if: env.HAS_TOKEN == 'true'
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: travel/backend/requirements.txt
+
+      - name: Install the assistant's dependencies
+        if: env.HAS_TOKEN == 'true'
+        run: pip install -r travel/backend/requirements.txt
+
+      - name: Start MySQL, Redis and the gateway
+        if: env.HAS_TOKEN == 'true'
+        run: |
+          docker compose up -d --wait mysql redis
+          ./mvnw -B -q package -DskipTests
+          GATEWAY_ADMIN_TOKEN=e2e-admin nohup java -jar target/llm-gateway-0.0.1-SNAPSHOT.jar > gateway.log 2>&1 &
+          for _ in $(seq 1 90); do curl -sf -o /dev/null localhost:8080/actuator/health && exit 0; sleep 1; done
+          echo "gateway did not become healthy"; tail -80 gateway.log; exit 1
+
+      # 固定请求"把浅草寺移到第二天"：脚本扮演两个上游（主上游第一次回 503），检查只有第一轮切到备用上游、
+      # move_to_day 只执行一次、浅草寺落在第 2 天、每轮恰好一条计费记录且记在实际服务的上游上
+      - name: Assistant -> gateway -> failover
+        if: env.HAS_TOKEN == 'true'
+        working-directory: travel/backend
+        env:
+          GATEWAY_URL: http://localhost:8080
+          GATEWAY_ADMIN_TOKEN: e2e-admin
+        run: python ../e2e/gateway_failover.py
+
+      - name: Gateway log
+        if: failure() && env.HAS_TOKEN == 'true'
+        run: tail -150 gateway.log

@@ -403,7 +403,7 @@ public class UsageLogRepository {
     public List<Map<String, Object>> recent(long keyId, int limit) {
         return jdbc.queryForList("""
                 SELECT request_id, model, provider, stream, status, outcome, prompt_tokens, completion_tokens,
-                       usage_estimated, cost_micros, ttft_ms, latency_ms, attempts, client, created_at
+                       usage_estimated, cost_micros, redis_pending, ttft_ms, latency_ms, attempts, client, created_at
                 FROM usage_logs WHERE key_id = ? ORDER BY id DESC LIMIT ?""", keyId, limit);
     }
 

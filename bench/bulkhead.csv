@@ -1,0 +1,3 @@
+bulkhead,max_connections,slow_concurrency,slow_limit,fast_concurrency,fast_ok,fast_failed,fast_rps,fast_ttft_p50_ms,fast_ttft_p95_ms,fast_ttft_p99_ms,fast_failures,slow_failures,bulkhead_rejected,gateway_threads,heap_mb
+false,400,500,150,100,0,300,0.00,-1,-1,-1,-1:300,-1:245 503:49 504:402,0,30,145
+true,400,500,150,100,2091,0,66.63,398,886,1005,-,-1:27 429:20007 503:17925 504:150,37932,34,210

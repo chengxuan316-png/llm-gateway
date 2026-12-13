@@ -10,14 +10,16 @@
 --
 -- KEYS[1] 当前窗口 RPM 计数   KEYS[2] 上一窗口 RPM 计数
 -- KEYS[3] 当前窗口 TPM 计数   KEYS[4] 上一窗口 TPM 计数
--- KEYS[5] 余额              KEYS[6] 这个请求的预扣记录（按请求 ID）
+-- KEYS[5] 账户（hash：b 余额，v 版本，r:请求ID 预扣，s:请求ID 已结算标记，见 settle.lua）
+-- KEYS[6] 这个 key 的在途预扣登记表（有序集合：请求 ID -> 截止时间）
 -- ARGV[1] 当前时间（毫秒）     ARGV[2] 窗口长度（毫秒）
 -- ARGV[3] RPM 上限（-1 不限）  ARGV[4] TPM 上限（-1 不限）
 -- ARGV[5] 本次预占的 token 数  ARGV[6] 本次预扣的费用   ARGV[7] 是否检查余额（1/0）
--- ARGV[8] 预扣记录保留多久（毫秒）
--- KEYS[7] 这个 key 的在途预扣登记表（有序集合：请求 ID -> 截止时间）
+-- ARGV[8] 不再使用（以前是预扣记录的过期时间）
 -- ARGV[9] 预扣的截止时间（毫秒，超过就当作请求已经死掉）   ARGV[10] 请求 ID
--- KEYS[8] 余额版本：预扣记成"金额:版本"，余额被重新加载后，结算就知道这笔预扣不在新余额里
+--
+-- 预扣记在账户 hash 里（字段 r:请求ID），和余额同在一个 key：余额被删掉重建时预扣跟着一起没了，
+-- 结算看不到预扣，就不会把它退到一份从没扣过它的新余额上。
 --
 -- 预扣记录：扣余额的同时，记下"这个请求预扣了多少"。结算和对账都看它：
 -- 有它，说明 Redis 的余额里已经扣过这个请求的预估费用，结算时退补差额；
@@ -91,16 +93,16 @@ if rpmOver or tpmOver then
 end
 
 if checkBalance then
-    local balance = redis.call('GET', KEYS[5])
+    local balance = redis.call('HGET', KEYS[5], 'b')
     if not balance then
         return {3, 0, 0}
     end
     if tonumber(balance) < cost then
         return {4, tonumber(balance), 0}
     end
-    redis.call('DECRBY', KEYS[5], cost)
-    redis.call('SET', KEYS[6], cost .. ':' .. (redis.call('GET', KEYS[8]) or '0'), 'PX', tonumber(ARGV[8]))
-    redis.call('ZADD', KEYS[7], tonumber(ARGV[9]), ARGV[10])
+    redis.call('HINCRBY', KEYS[5], 'b', -cost)
+    redis.call('HSET', KEYS[5], 'r:' .. ARGV[10], cost)
+    redis.call('ZADD', KEYS[6], tonumber(ARGV[9]), ARGV[10])
 end
 
 -- 计数器保留两个窗口长度：下一个窗口还要把它当"上一窗口"来读

@@ -144,11 +144,20 @@ public class LoadTest {
                     .collect(java.util.stream.Collectors.groupingBy(Result::status, java.util.TreeMap::new,
                             java.util.stream.Collectors.counting())));
         }
-        System.out.printf(Locale.ROOT, "TTFT   p50=%dms p90=%dms p99=%dms%n", p(ttft, 50), p(ttft, 90), p(ttft, 99));
-        System.out.printf(Locale.ROOT, "total  p50=%dms p90=%dms p99=%dms%n", p(total, 50), p(total, 90), p(total, 99));
-        // 一行机器可读的结果，方便脚本收集成表格
-        System.out.printf(Locale.ROOT, "RESULT,%s,%d,%d,%d,%.2f,%d,%d,%d,%d,%d%n", label, concurrency, ok, failed, rps,
-                p(ttft, 50), p(ttft, 99), p(total, 50), p(total, 99), p(ttft, 90));
+        System.out.printf(Locale.ROOT, "TTFT   p50=%dms p90=%dms p95=%dms p99=%dms%n", p(ttft, 50), p(ttft, 90),
+                p(ttft, 95), p(ttft, 99));
+        System.out.printf(Locale.ROOT, "total  p50=%dms p90=%dms p95=%dms p99=%dms%n", p(total, 50), p(total, 90),
+                p(total, 95), p(total, 99));
+        // 失败按状态码：429/503 是网关主动拒绝（快速失败），-1 是连接层面的（超时、被拒绝）
+        String byStatus = results.stream().filter(r -> !r.ok())
+                .collect(java.util.stream.Collectors.groupingBy(Result::status, java.util.TreeMap::new,
+                        java.util.stream.Collectors.counting()))
+                .entrySet().stream().map(e -> e.getKey() + ":" + e.getValue())
+                .collect(java.util.stream.Collectors.joining(" "));
+        // 一行机器可读的结果，方便脚本收集成表格（前 11 列和以前一样，后面是新加的）
+        System.out.printf(Locale.ROOT, "RESULT,%s,%d,%d,%d,%.2f,%d,%d,%d,%d,%d,%d,%d,%s%n", label, concurrency, ok,
+                failed, rps, p(ttft, 50), p(ttft, 99), p(total, 50), p(total, 99), p(ttft, 90), p(ttft, 95),
+                p(total, 95), byStatus.isEmpty() ? "-" : byStatus);
     }
 
     private static long p(List<Long> sorted, int percentile) {

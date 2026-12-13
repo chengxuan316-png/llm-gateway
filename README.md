@@ -63,11 +63,11 @@ flowchart LR
 | 协议 | `POST /v1/chat/completions`（流式 / 非流式）、`GET /v1/models`；OpenAI ⇄ Anthropic 双向转换，含流式事件 |
 | 鉴权 | 虚拟 key（只存哈希）、过期时间、禁用即时生效；缓存穿透、击穿、雪崩防护 |
 | 限流 | 每个 key 的 RPM 和 TPM，Redis 滑动窗口计数器；429 响应头与 OpenAI 一致 |
-| 计费 | 每个模型的输入 / 输出单价；预扣 + 结算；BigDecimal 计算、微美元存储；先记账、确认落盘再在 Redis 扣钱，任意一步之间崩溃或断电，两本账都只有"都收一次"和"都不收"两种结局（[说明](docs/billing.md)）；账单存不进去时暂停计费请求；中途断开时用分词器按已输出的文字计费，估算误差可评测；进程死后在途请求的预扣按截止时间自动退回 |
-| 路由 | 多上游加权分流、备用上游（权重 0）、跨协议失败切换 |
-| 容错 | 每个上游和 Redis 各一个熔断器；Redis 故障时三级降级：短时间按本地保守额度（按存活实例数分）和应急预算放行，时间长了暂停计费请求，每个 key 可选 FAIL_OPEN / LOCAL_FALLBACK / FAIL_CLOSED（[说明](docs/degradation.md)）；恢复后按请求 ID 幂等对账 |
+| 计费 | 每个模型的输入 / 输出单价；预扣 + 结算；BigDecimal 计算、微美元存储；先记账、确认落盘再在 Redis 扣钱，任意一步之间崩溃或断电，两本账都只有"都收一次"和"都不收"两种结局（[说明](docs/billing.md)）；账单可选经 Kafka 写库（有副本，机器丢失只丢一个批次）；账单存不进去时暂停计费请求；中途断开时用分词器按已输出的文字计费，估算误差可评测；进程死后在途请求的预扣按截止时间自动退回 |
+| 路由 | 多上游加权分流、备用上游（权重 0）、跨协议失败切换；动态路由：后台增改下线模型、改权重、回滚，不重启、各实例秒级一致；可按上游实时延迟挑首选（[说明](docs/routing.md)） |
+| 容错 | 每个上游和 Redis 各一个熔断器；Redis 故障时三级降级：短时间按本地保守额度（按存活实例数分）和应急预算放行，时间长了暂停计费请求，每个 key 可选 FAIL_OPEN / LOCAL_FALLBACK / FAIL_CLOSED；Redis 反复抖动时恢复有 30 秒滞后、应急预算按小时算不按故障次数重置（[说明](docs/degradation.md)）；恢复后按请求 ID 幂等对账；三层并发隔离（全局、每个 key、每个上游），一个上游挂住只堆满它自己的名额（[说明](docs/bulkhead.md)） |
 | 观测 | Prometheus 指标（QPS、延迟与 TTFT 直方图、token、费用、失败切换、熔断状态）+ 自动配置的 Grafana 看板；OpenTelemetry 调用链（鉴权、准入、每次上游尝试、等第一个事件、转发、结算各一段，接在调用方的 trace 下面，并用 `traceparent` 传给上游），存进 Tempo |
-| 管理 | 创建 / 禁用 key、改限额、充值、查用量、查看与重置熔断器 |
+| 管理 | 控制台 `/console`：状态灯条（Redis、降级、计费、上游、并发、路由版本）、模型路由（拖权重、编辑、历史、回滚）、虚拟 key（创建、限额、充值、用量、禁用）、熔断器重置；同样的功能都有 REST 接口 |
 
 ## 快速开始
 
@@ -91,16 +91,18 @@ curl -N localhost:8080/v1/chat/completions -H 'Authorization: Bearer <key>' \
 
 更多：
 
+- 控制台：http://localhost:8080/console ，输入 `GATEWAY_ADMIN_TOKEN`
+- 账单经 Kafka：`docker compose --profile kafka up -d kafka`，启动网关时加 `GATEWAY_USAGE_SINK=kafka`（[说明](docs/billing.md#可插拔的账单存储kafka)）
 - 监控：`docker compose --profile monitoring up -d`，打开 http://localhost:3000 （[说明](docs/monitoring.md)）
 - 调用链：再加 `TRACING_EXPORT=true` 启动网关，在 Grafana 的 Explore → Tempo 里按 trace ID 查（[说明](docs/monitoring.md#调用链)）
 - 失败切换演示：`java -Dfail-rate=0.5 mock/MockLlm.java` 加上 `java -Dport=9001 mock/MockLlm.java`，调用 `mock-gpt-ha`
-- 压测：`bench/run-benchmark.sh virtual && bench/run-benchmark.sh platform`（[报告](docs/benchmark.md)）；更全的对照组（平台线程 200/800/1200、并发拐点、Redis 故障、单/三实例、30 分钟长跑、刷盘策略）：`bench/run-all-experiments.sh`（[设计](docs/benchmark-plan.md)）
+- 压测：`bench/run-benchmark.sh virtual && bench/run-benchmark.sh platform`（[报告](docs/benchmark.md)）；更全的对照组（平台线程 200/800/1200、并发拐点、Redis 故障、单/三实例、30 分钟长跑、刷盘策略）：`bench/run-all-experiments.sh`（[设计](docs/benchmark-plan.md)）；虚拟线程 / 平台线程 / 资源占用矩阵（TTFT P50/P95/P99、CPU、堆、RSS、GC、OS 线程、FD）：`bench/threads-matrix.sh`（[结果](docs/benchmark-threads.md)）；舱壁对照：`bench/bulkhead-experiment.sh`（[结果](docs/bulkhead.md#对照实验benchbulkhead-experimentsh)）
 - token 估算误差：`eval/token_estimate.py`（[说明](docs/billing.md#没有-usage-时的-token-估算)）
 
 ## 测试
 
 ```bash
-./mvnw test      # 158 个测试，Testcontainers 自动起真实的 MySQL 和 Redis
+./mvnw test      # 176 个测试，Testcontainers 自动起真实的 MySQL 和 Redis
 ./mvnw verify    # 再加 JaCoCo 覆盖率报告（target/site/jacoco）：行 88.6%，分支 75.8%
 ```
 
@@ -112,9 +114,9 @@ curl -N localhost:8080/v1/chat/completions -H 'Authorization: Bearer <key>' \
 python3 chaos/run.py --scenario all
 ```
 
-**计费故障注入**（[说明](docs/billing.md#故障注入实验)）：在计费状态机的每一步之间注入 kill -9、断电、磁盘写不进、数据库挂、Redis 结算失败，以及充值、余额重建、Redis 丢数据和结算的各种先后顺序，共 26 个实验；另有一个完整 HTTP 链路的并发测试（并发请求 + 充值 + Redis 丢数据）。把关键改动去掉，对应的实验都会失败。
+**计费故障注入**（[说明](docs/billing.md#故障注入实验)）：在计费状态机的每一步之间注入 kill -9、断电、磁盘写不进、数据库挂、Redis 结算失败，以及充值、余额重建、Redis 丢数据和结算的各种先后顺序，以及"结算后崩溃 + Redis 丢账户"的组合，共 29 个实验；另有一个完整 HTTP 链路的并发测试（并发请求 + 充值 + Redis 丢数据）。把关键改动去掉，对应的实验都会失败。
 
-**CI**：`.github/workflows/ci.yml`，每次 push / PR 跑编译、全部测试（Testcontainers）、JaCoCo，再构建 Docker 镜像。
+**CI**：`.github/workflows/ci.yml`，每次 push / PR 跑编译、全部测试（Testcontainers）、JaCoCo 覆盖率门槛（总行 85%、分支 70%、计费核心 87%，低于就失败；当前 89% / 77%），测试报告标注在 PR 上；再构建 Docker 镜像并真的跑起来（`ci/smoke-image.sh`）：健康检查 UP、非 root、流式和非流式请求都真的有正文、两条账单入库且没有待对账的、Redis 和 MySQL 余额都正好是预期的 999,990 微美元、`docker stop` 正常退出；最后跑跨项目端到端：行程规划项目的 AI 助手经这个网关调模型，主上游第一次 503，检查只有那一轮切到备用、工具只执行一次、每轮恰好一条计费记录（行程规划仓库是私有的，需要配 `TRAVEL_PLANNER_TOKEN`，没配就跳过）。
 
 **多实例**（[报告](docs/cluster.md)）：三台网关在 Nginx 后面，验证限流不被突破、余额不被并发超扣、kill -9 一台后账单全部恢复、对账不重复、缓存变更在各实例 200ms 内生效、三台同时充值和结算（中途清空 Redis）两本账一致、Redis 故障时降级额度按实例数分。它测出了三个实例重复对账（一半的工作是重复的，改成 `SKIP LOCKED` 认领后降到 1%）、重建余额和写账单的死锁、Redis 清空后实例数被低估。
 
@@ -149,7 +151,7 @@ docs/      压测报告、计费一致性、多实例、监控说明
 - **虚拟线程而不是 WebFlux**：LLM 请求是长时间等待的 IO 密集型负载，虚拟线程用同步写法就能获得和响应式相当的并发能力，代码好写、好调试。注意 JDK 21 中 `synchronized` 内阻塞会 pin 住 carrier 线程，所以 key 缓存用了 Caffeine 的异步加载。
 - **降级而不是简单的失败放行**：Redis 故障时，短时间按本地保守额度放行（可用性优先，钱照样记在数据库里），时间长了暂停计费请求（成本可控）；而鉴权在 Redis 和 MySQL 都不可用时直接拒绝（安全优先）。
 - **最终一致**：数据库余额由用量日志批量同步；key 禁用在多实例间最晚 30 秒生效（Redis 不可用时）。
-- **先记账，再扣钱**：请求结束时先把用量记录追加到本地预写日志（`redis_pending` 先记成 true），等 fsync 确认（组提交，并发的等待合并成一次 fsync，每个计费请求多约 0.1ms），再去 Redis 结算，结算完追加一行结果。反过来的话，Redis 扣完钱进程就死了，账单就没了。任意一步之间崩溃，记录要么没落盘（Redis 也没扣，预扣到期退回），要么带着待对账标记进数据库，由对账补齐；Redis 结算和对账共用一个按请求 ID 的标记，所以不会扣两次。日志写不进去就同步写数据库；数据库也写不进去就不扣钱，并暂停计费请求（[说明](docs/billing.md)）。
+- **先记账，再扣钱**：请求结束时先把用量记录追加到本地预写日志（`redis_pending` 先记成 true），等 fsync 确认（组提交，并发的等待合并成一次 fsync，每个计费请求多约 0.1ms），再去 Redis 结算，结算完追加一行结果。反过来的话，Redis 扣完钱进程就死了，账单就没了。任意一步之间崩溃，记录要么没落盘（Redis 也没扣，预扣到期退回），要么带着待对账标记进数据库，由对账补齐；Redis 结算和对账共用一个按请求 ID 的标记，所以不会扣两次。标记和余额、预扣放在同一个 Redis hash 里，同生共死：之前标记是单独一个带过期时间的 key，"结算后进程崩溃 + 标记单独丢失"会重复扣费（测试复现过），现在标记丢了余额一定也丢了，从 MySQL 带新版本重建。日志写不进去就同步写数据库；数据库也写不进去就不扣钱，并暂停计费请求（[说明](docs/billing.md)）。
 - **用量日志不丢、不重**：后台线程从检查点开始批量写库，写库成功后才推进检查点。重复投递（写库成功但检查点没存上就崩了）靠 `request_id` 去重、唯一索引兜底：至少一次投递加幂等。之前的"内存队列 → 重试 → 落盘"在数据库挂住时会丢数据，混沌测试复现后换成了现在的方案，过程见[报告](docs/chaos.md)。
 - **Redis 恢复后的余额对账**：降级期间放行的请求照常写用量日志、扣数据库余额，但 Redis 里的旧余额还在（数据没丢），不会重新加载，于是偏高、可能透支。做法是让 Redis 结算不上的请求在用量日志里标成 `redis_pending`，后台在 Redis 恢复后逐条补进 Redis：有预扣记录就退补差额，没有就直接扣实际费用。每个请求一旦记进 Redis 余额（正常结算或对账）就留一个标记，所以重复对账、"脚本执行成功但网关超时以为失败"都不会重复扣。只按单个请求调整，不用数据库余额覆盖 Redis，因此对账时仍在进行的请求的预扣不受影响。Redis 丢了数据、从数据库重新加载余额时，加载值里已经扣了待对账的请求，加载的同时把它们标成已对账。
 - **余额版本由 MySQL 分配**：充值会删掉 Redis 余额、从 MySQL 重建。重建前后的结算和入库有多种交错：在途请求的预扣扣在旧余额上（会被退两次，复现 1820 应为 1400）；结算扣在旧余额上、账单还在本地日志里没入库，重建的快照里就没有它（复现 1450 应为 1400）。现在重建时在同一个事务里锁住 key 行、版本加一；预扣、结算标记、账单行都记下版本，账单入库时版本落后就交给对账扣在新版本上（[说明](docs/billing.md#充值余额重建和结算之间的竞态)）。

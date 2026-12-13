@@ -140,7 +140,7 @@ for C in $LEVELS; do
   grep -v '^RESULT' /tmp/bench-run.log | grep -v 'Picked up' || true
   echo "gateway threads=$THREADS_NOW heap=${HEAP}MB degraded admissions=$DEGRADED"
   # RESULT,label,concurrency,ok,failed,rps,ttft50,ttft99,total50,total99,ttft90
-  IFS=, read -r _ _ CONC OK FAILED RPS T50 T99 TOT50 TOT99 T90 < <(grep '^RESULT' /tmp/bench-run.log)
+  IFS=, read -r _ _ CONC OK FAILED RPS T50 T99 TOT50 TOT99 T90 _ < <(grep '^RESULT' /tmp/bench-run.log)
   echo "$LABEL,$MODE,$THREADS,$INSTANCES,$REDIS,$METERED,$JOURNAL,$CONC,$OK,$FAILED,$RPS,$T50,$T99,$TOT50,$TOT99,$T90,$THREADS_NOW,$HEAP,$DEGRADED" >> "$RESULTS"
 done
 echo "results appended to $RESULTS"

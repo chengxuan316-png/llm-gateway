@@ -50,12 +50,6 @@ public class QuotaService {
 
     /** 预扣记录保留多久：比任何一个请求都长得多，过期只是兜底清理 */
     static final Duration RESERVATION_TTL = Duration.ofHours(24);
-    /**
-     * "已结算"标记的兜底过期时间。正常情况下标记在账单入库（不需要对账）或对账完成之后就被显式删除，
-     * 只有删除失败才靠它回收；本地日志的积压时间有上限（超过就暂停计费请求，见 UsageLogWriter），
-     * 上限远小于这个时间，所以标记不会在它保护的账单入库之前过期。
-     */
-    static final Duration MARKER_TTL = Duration.ofDays(30);
 
     /** 结算的结果，见 settle.lua 的返回值 */
     public static final long NO_BALANCE = -1;
@@ -144,8 +138,7 @@ public class QuotaService {
         List<String> keys = List.of(
                 tag + ":rpm:" + window, tag + ":rpm:" + (window - 1),
                 tag + ":tpm:" + window, tag + ":tpm:" + (window - 1),
-                balanceKey(key.id()), reservationKey(key.id(), requestId), reservationsKey(key.id()),
-                balanceVersionKey(key.id()));
+                balanceKey(key.id()), reservationsKey(key.id()));
         Admission admission = new Admission(key.id(), key.metered(), keys.get(2), tokens, cost, requestId);
 
         try {
@@ -207,12 +200,9 @@ public class QuotaService {
         long tokenDelta = (long) actualTokens - a.reservedTokens();
         try {
             Long result = redisGuard.call(() -> redis.execute(SETTLE,
-                    List.of(a.tpmKey(), balanceKey(a.keyId()), reservationKey(a.keyId(), a.requestId()),
-                            reconciledKey(a.keyId(), a.requestId()), reservationsKey(a.keyId()),
-                            balanceVersionKey(a.keyId())),
+                    List.of(a.tpmKey(), balanceKey(a.keyId()), reservationsKey(a.keyId())),
                     String.valueOf(tokenDelta), String.valueOf(a.metered() ? actualCost : 0),
-                    a.metered() ? "1" : "0", String.valueOf(MARKER_TTL.toMillis()), a.requestId(),
-                    String.valueOf(deadlineMillis)));
+                    a.metered() ? "1" : "0", a.requestId(), String.valueOf(deadlineMillis)));
             return result == null ? FAILED : result;
         } catch (RuntimeException e) {
             log.warn("quota settle failed for key {}, will reconcile: {}", a.keyId(), e.getMessage());
@@ -222,7 +212,7 @@ public class QuotaService {
 
     /**
      * 删掉"已结算"标记：账单已经入库且不需要对账，或者对账已经完成，标记就没用了。
-     * 删不掉也没关系，标记会在 {@link #MARKER_TTL} 后过期。
+     * 删不掉也没关系：标记只占账户 hash 里一个字段，下次余额重建时随旧账户一起消失，不影响正确性。
      */
     public void forgetSettlements(Map<Long, List<String>> requestIdsByKey) {
         if (requestIdsByKey.isEmpty()) {
@@ -231,7 +221,7 @@ public class QuotaService {
         try {
             redisGuard.run(() -> requestIdsByKey.forEach((keyId, ids) -> {
                 if (!ids.isEmpty()) {
-                    redis.delete(ids.stream().map(id -> reconciledKey(keyId, id)).toList());
+                    redis.opsForHash().delete(balanceKey(keyId), ids.stream().map(id -> (Object) ("s:" + id)).toArray());
                 }
             }));
         } catch (RuntimeException e) {
@@ -246,9 +236,7 @@ public class QuotaService {
      */
     public boolean reconcile(long keyId, String requestId, long actualCost) {
         Long applied = redisGuard.call(() -> redis.execute(RECONCILE,
-                List.of(balanceKey(keyId), reservationKey(keyId, requestId), reconciledKey(keyId, requestId),
-                        reservationsKey(keyId), balanceVersionKey(keyId)),
-                String.valueOf(actualCost), String.valueOf(MARKER_TTL.toMillis()), requestId));
+                List.of(balanceKey(keyId), reservationsKey(keyId)), String.valueOf(actualCost), requestId));
         return applied != null && applied == 1;
     }
 
@@ -303,8 +291,7 @@ public class QuotaService {
                     redis.opsForZSet().rangeByScore(registry, Double.NEGATIVE_INFINITY, nowMillis, 0, 500));
             for (String requestId : expired == null ? Set.<String>of() : expired) {
                 Long refunded = redisGuard.call(() -> redis.execute(RELEASE,
-                        List.of(balanceKey(keyId), reservationKey(keyId, requestId), registry,
-                                balanceVersionKey(keyId)), requestId));
+                        List.of(balanceKey(keyId), registry), requestId));
                 if (refunded != null && refunded > 0) {
                     count++;
                     micros += refunded;
@@ -333,13 +320,12 @@ public class QuotaService {
     private boolean loadBalance(long keyId) {
         try {
             return usage.reloadBalance(keyId, snapshot -> {
-                List<String> keys = new ArrayList<>();
-                keys.add(balanceKey(keyId));
-                keys.add(balanceVersionKey(keyId));
-                snapshot.pendingRequestIds().forEach(id -> keys.add(reconciledKey(keyId, id)));
-                Long loaded = redisGuard.call(() -> redis.execute(LOAD_BALANCE, keys,
-                        String.valueOf(snapshot.balanceMicros()), String.valueOf(snapshot.version()),
-                        String.valueOf(MARKER_TTL.toMillis())));
+                List<String> args = new ArrayList<>();
+                args.add(String.valueOf(snapshot.balanceMicros()));
+                args.add(String.valueOf(snapshot.version()));
+                args.addAll(snapshot.pendingRequestIds());
+                Long loaded = redisGuard.call(() -> redis.execute(LOAD_BALANCE,
+                        List.of(balanceKey(keyId), balanceVersionKey(keyId)), args.toArray()));
                 if (loaded != null && loaded == -1) {
                     // Redis 里的版本比数据库分配的还新（升级前 Redis 自己递增过版本）：把数据库的版本推到它前面再来
                     String current = redisGuard.call(() -> redis.opsForValue().get(balanceVersionKey(keyId)));
@@ -373,30 +359,32 @@ public class QuotaService {
         return script;
     }
 
-    static String balanceKey(long keyId) {
-        return "gw:{k" + keyId + "}:bal";
+    /**
+     * 账户：一个 hash，余额（b）、版本（v）、这份余额上的预扣（r:请求ID）和已结算标记（s:请求ID）放在一起。
+     * 放在一个 key 里，它们要么一起在、要么一起没（过期、淘汰、Redis 丢数据都是整个 key），
+     * 不会出现"标记丢了余额还在"导致对账重复扣钱（见 settle.lua）。同一个 hash tag 保证在同一个分片上。
+     */
+    public static String balanceKey(long keyId) {
+        return "gw:{k" + keyId + "}:acct";
+    }
+
+    /** 测试和运维用：Redis 里这个 key 的余额，账户不存在时为 null */
+    public static Long redisBalance(StringRedisTemplate redis, long keyId) {
+        Object value = redis.opsForHash().get(balanceKey(keyId), "b");
+        return value == null ? null : Long.parseLong(value.toString());
     }
 
     /**
-     * 余额版本：每次从数据库重新加载余额就加一。预扣记下自己扣在哪个版本上，
-     * 充值（删掉余额、重新加载）时还在进行的请求，结算和退回时就不会把预扣退到新余额上
+     * Redis 见过的最高余额版本（账户被删掉后它还在）：重建时版本只往前走，
+     * 一次被回滚的重建留下的版本号不会被另一份余额重复使用
      */
     static String balanceVersionKey(long keyId) {
         return "gw:{k" + keyId + "}:balv";
     }
 
-    /** 同一个 hash tag：和余额在同一个分片上，Lua 脚本才能一起操作 */
-    static String reservationKey(long keyId, String requestId) {
-        return "gw:{k" + keyId + "}:res:" + requestId;
-    }
-
-    /** 这个 key 所有在途预扣的登记表：请求 ID -> 截止时间 */
+    /** 这个 key 所有在途预扣的登记表：请求 ID -> 截止时间（找过期的预扣要按时间范围查，所以单独一个有序集合） */
     static String reservationsKey(long keyId) {
         return "gw:{k" + keyId + "}:resv";
-    }
-
-    static String reconciledKey(long keyId, String requestId) {
-        return "gw:{k" + keyId + "}:rec:" + requestId;
     }
 
     private static long code(List<?> result) {

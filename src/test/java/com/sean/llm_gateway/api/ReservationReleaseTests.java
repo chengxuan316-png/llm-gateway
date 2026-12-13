@@ -112,6 +112,6 @@ class ReservationReleaseTests extends GatewayTestSupport {
     }
 
     private long redisBalance(long keyId) {
-        return Long.parseLong(redis.opsForValue().get("gw:{k" + keyId + "}:bal"));
+        return com.sean.llm_gateway.quota.QuotaService.redisBalance(redis, keyId);
     }
 }

@@ -57,6 +57,13 @@ public class ClusterMembership implements SmartLifecycle {
     }
 
     /** 当前（或故障前最后一次看到的）存活实例数，至少 1 */
+    /** 每次心跳的结果（true 成功）：降级限流用它判断 Redis 是否连续健康，不必等到有请求 */
+    private volatile java.util.function.Consumer<Boolean> heartbeatListener = ok -> { };
+
+    public void onHeartbeat(java.util.function.Consumer<Boolean> listener) {
+        this.heartbeatListener = listener;
+    }
+
     public int instances() {
         return lastKnown > 0 ? lastKnown : assumedInstances;
     }
@@ -83,7 +90,9 @@ public class ClusterMembership implements SmartLifecycle {
                     lastKnown = recent.stream().mapToInt(Integer::intValue).max().orElse(alive.intValue());
                 }
             }
+            heartbeatListener.accept(true);
         } catch (RuntimeException e) {
+            heartbeatListener.accept(false);
             log.debug("cluster heartbeat failed, keeping the last known instance count {}: {}", instances(),
                     e.getMessage());
         }

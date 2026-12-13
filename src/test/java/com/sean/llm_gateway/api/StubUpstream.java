@@ -59,6 +59,10 @@ class StubUpstream {
     volatile Headers lastHeaders;
     final AtomicBoolean sawClientDisconnect = new AtomicBoolean();
     final AtomicInteger requestCount = new AtomicInteger();
+    /** 设了就在回响应之前一直等它（模拟上游不响应），测试结束前 countDown 放行 */
+    volatile java.util.concurrent.CountDownLatch hold;
+    /** 正被 hold 住的请求数 */
+    final AtomicInteger held = new AtomicInteger();
 
     private StubUpstream(HttpServer server) {
         this.server = server;
@@ -103,6 +107,11 @@ class StubUpstream {
         lastHeaders = null;
         sawClientDisconnect.set(false);
         requestCount.set(0);
+        java.util.concurrent.CountDownLatch h = hold;
+        hold = null;
+        if (h != null) {
+            h.countDown();
+        }
     }
 
     void stop() {
@@ -115,6 +124,15 @@ class StubUpstream {
             lastPath = ex.getRequestURI().getPath();
             lastRequestBody = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             lastHeaders = ex.getRequestHeaders();
+            java.util.concurrent.CountDownLatch h = hold;
+            if (h != null) {
+                held.incrementAndGet();
+                try {
+                    h.await(30, java.util.concurrent.TimeUnit.SECONDS);
+                } finally {
+                    held.decrementAndGet();
+                }
+            }
             boolean stream = lastRequestBody.replace(" ", "").contains("\"stream\":true");
             int status = anthropic && anthropicStatus != 0 ? anthropicStatus : this.status;
             if (status != 200) {

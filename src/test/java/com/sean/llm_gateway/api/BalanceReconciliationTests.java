@@ -116,7 +116,7 @@ class BalanceReconciliationTests extends GatewayTestSupport {
         awaitRows(key.id(), 2);
 
         // Redis 丢了这个余额（比如重启没持久化）：下次准入从数据库加载，加载值已经包含那笔费用
-        redis.delete(balanceKey(key.id()));
+        redis.delete(com.sean.llm_gateway.quota.QuotaService.balanceKey(key.id()));
         send(key.key(), once);
         awaitRows(key.id(), 3);
         reconciler.reconcileOnce();
@@ -139,12 +139,9 @@ class BalanceReconciliationTests extends GatewayTestSupport {
         }
     }
 
-    private static String balanceKey(long keyId) {
-        return "gw:{k" + keyId + "}:bal";
-    }
 
     private long redisBalance(long keyId) {
-        return Long.parseLong(redis.opsForValue().get(balanceKey(keyId)));
+        return com.sean.llm_gateway.quota.QuotaService.redisBalance(redis, keyId);
     }
 
     private long databaseBalance(long keyId) {
@@ -158,7 +155,8 @@ class BalanceReconciliationTests extends GatewayTestSupport {
     /** 等到有 count 个请求处于"已预扣、未结算"状态。 */
     private void awaitReservations(long keyId, int count) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 5_000;
-        while (redis.keys("gw:{k" + keyId + "}:res:*").size() < count) {
+        while (redis.opsForHash().keys(com.sean.llm_gateway.quota.QuotaService.balanceKey(keyId)).stream()
+                .filter(f -> f.toString().startsWith("r:")).count() < count) {
             assertThat(System.currentTimeMillis()).as("reservations for key %d", keyId).isLessThan(deadline);
             Thread.sleep(20);
         }

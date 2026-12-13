@@ -22,7 +22,7 @@
 
 ```
 每个实例的 RPM = floor(key 的 RPM × local-share ÷ 存活实例数)，至少 1
-每个实例的应急预算 = emergency-budget ÷ 存活实例数
+每个实例的应急预算 = emergency-budget ÷ 存活实例数（每个预算窗口一份，默认 1 小时）
 ```
 
 `local-share` 默认 0.5：就算每个实例都把自己那份用满，整个集群降级期间也只放行正常限额的一半。没设 RPM 上限的 key 按 `local-rpm-limit` 算。
@@ -30,6 +30,24 @@
 **实例数不能写死**：扩容、缩容、实例挂掉都会变。每个实例每 5 秒在 Redis 里登记心跳，15 秒内有心跳的算存活（`ClusterMembership`）。Redis 不可用时读不到了，就用故障前看到的数。取的是最近 30 秒里见过的最大值，因为 Redis 丢了数据之后各实例要几秒才重新登记，这期间读到的数偏小（多实例实验里见过一个实例短暂以为集群只有它自己），按偏小的数分额度会超额。偏大只会更保守。
 
 已知局限：故障期间扩容的新实例从没见过实例名单，按 `assumed-instances` 算；"至少 1"让很小的限额在很多实例下会略超（比如 RPM 2、5 个实例，每个实例 1 个，集群 5 个）。
+
+## Redis 反复抖动
+
+改之前，故障的边界是"第一次准入失败"到"第一次准入成功"，应急预算按故障算、恢复时清零。Redis 断 1 秒、好 1 秒地抖下去，
+每次都是一次新故障：预算每次重给，"超过 30 秒算长时间故障"的计时也每次清零，永远到不了暂停计费请求那一步。
+`flappingRedisDoesNotRefillTheEmergencyBudget` 在旧逻辑上抖 10 次能花掉 10 份预算。
+
+现在三条规则：
+
+1. **恢复有滞后**：看到 Redis 成功（请求或者心跳）之后，要连续 `recovery-period`（30 秒）没有再出错，这次故障才算结束。
+   期间再出错算同一次故障，长时间故障的计时接着走。光是"很久没有出错"不算恢复，可能只是很久没有请求；
+   每 5 秒一次的实例心跳会报告 Redis 的状态，所以没有请求时也能看到恢复，心跳失败会打断"连续健康"的计时。
+2. **预算按固定窗口算**：每个 key 每 `budget-window`（1 小时）一份，和故障次数无关。一小时里抖多少次都只有一份。
+3. **累计时长有上限**：每次断 20 秒、好 40 秒（每次都真的恢复了，也都没到 30 秒的门槛），一小时里累计降级超过
+   `max-degraded-per-window`（2 分钟）也暂停计费请求。
+
+指标：`gateway_quota_degraded_episodes_total`（故障次数，滞后期内的抖动算一次）、`gateway_quota_degraded_time_seconds_total`
+（累计降级时间）、`gateway_quota_degraded_active`（当前是否在降级）。抖动表现为 episodes 涨得快而每次 time 很短，可以对 episodes 的增长率告警。
 
 ## 每个 key 选自己的策略
 
@@ -52,11 +70,16 @@ gateway:
     max-degraded-duration: 30s
     emergency-budget: 100000     # 微美元，0.1 美元
     assumed-instances: 3
+    recovery-period: 30s
+    budget-window: 1h
+    max-degraded-per-window: 2m
 ```
 
 ## 验证
 
-`DegradedLimiterTests`：额度按实例数分、TPM、应急预算整个故障期间不重置、超过时长后计费 key 暂停而不计费 key 不受影响、按 key 选策略、Redis 恢复后计数清零。
+`DegradedLimiterTests`：额度按实例数分、TPM、应急预算整个窗口不重置、超过时长后计费 key 暂停而不计费 key 不受影响、按 key 选策略；
+抖动：抖 10 次只有一份预算且只算一次故障、抖动的故障照样计时到暂停、频繁短故障累计到上限暂停、没有成功的空档不算恢复、
+心跳失败打断恢复计时、真正恢复后长故障计时重来但同一小时预算不再给。把"恢复滞后"和"按窗口算预算"去掉，其中 4 个测试失败。
 
 多实例实验（`python3 cluster/run.py degraded`，三台网关在 Nginx 后面，暂停 Redis）：
 

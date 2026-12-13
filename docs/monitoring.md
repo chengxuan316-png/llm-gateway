@@ -39,6 +39,16 @@ docker compose --profile monitoring up -d     # MySQL、Redis、Prometheus（:90
 | `gateway_usage_journal_corrupt_checkpoints_total` | counter | | 检查点损坏、从最老的段重放的次数 |
 | `gateway_quota_reconcile_applied_total` / `..._skipped_total` | counter | | 对账补进 Redis 的 / 发现已经补过而跳过的 |
 | `resilience4j_circuitbreaker_state` | gauge | name, state | 每个上游和 Redis 的熔断状态 |
+| `gateway_quota_degraded_episodes_total` | counter | | Redis 故障次数（恢复滞后期内的抖动算一次）；涨得快而每次很短就是抖动 |
+| `gateway_quota_degraded_time_seconds_total` | counter | | 累计降级时间 |
+| `gateway_quota_degraded_active` | gauge | | 1 表示正在降级 |
+| `gateway_bulkhead_active` / `_limit` / `_waiting` | gauge | scope, name | 舱壁的在途数、上限、排队数（全局和每个上游） |
+| `gateway_bulkhead_rejected_total` | counter | scope, name | 被舱壁拒绝的请求（key 这一层 name 为 `-`，不按 key 打标签） |
+| `gateway_bulkhead_wait_seconds` | timer | | 等名额花的时间 |
+| `gateway_routing_version` | gauge | | 本实例正在用的路由表版本；各实例应该几秒内一致 |
+| `gateway_usage_kafka_sent_total` / `_consumed_total` | counter | unit | 账单经 Kafka 时发出 / 消费的批次和条数 |
+| `gateway_usage_kafka_consume_failures_total` | counter | | 消费者写库失败（会重试） |
+| `gateway_usage_kafka_dead_letters_total` | counter | | 读不懂、转到死信 topic 的批次，大于 0 必须人工处理 |
 
 以及 Spring Boot 自带的 JVM、Tomcat、HikariCP 连接池指标。
 
@@ -88,3 +98,7 @@ TRACING_EXPORT=true ./mvnw spring-boot:run    # 默认不导出：没开 Tempo �
 | 日志磁盘快满 | `max(gateway_usage_journal_disk_used_percent) > 80` |
 | 日志损坏 | `increase(gateway_usage_journal_corrupt_lines_total[1h]) > 0` |
 | Redis 降级中 | `increase(gateway_quota_degraded_total[1m]) > 0` |
+| Redis 抖动 | `increase(gateway_quota_degraded_episodes_total[10m]) > 3` |
+| 舱壁在拒绝 | `sum by (scope, name) (increase(gateway_bulkhead_rejected_total[5m])) > 0` |
+| 路由表各实例不一致 | `max(gateway_routing_version) - min(gateway_routing_version) > 0`（持续 1 分钟） |
+| 账单进了死信 | `increase(gateway_usage_kafka_dead_letters_total[5m]) > 0` |

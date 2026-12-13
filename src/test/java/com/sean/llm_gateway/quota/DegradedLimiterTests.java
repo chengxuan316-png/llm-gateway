@@ -23,8 +23,9 @@ class DegradedLimiterTests {
     private final AtomicLong now = new AtomicLong(T0);
     private final ClusterMembership cluster = mock(ClusterMembership.class);
     private final Degradation config = new Degradation(Mode.LOCAL_FALLBACK, 0.5, 60, Duration.ofSeconds(30),
-            100_000, 3);
-    private final DegradedLimiter limiter = new DegradedLimiter(config, cluster, new SimpleMeterRegistry(), now::get);
+            100_000, 3, Duration.ofSeconds(30), Duration.ofHours(1), Duration.ofMinutes(2));
+    private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
+    private final DegradedLimiter limiter = new DegradedLimiter(config, cluster, meters, now::get);
 
     @Test
     void theLocalRpmIsTheClusterShareDividedByTheInstances() {
@@ -81,7 +82,7 @@ class DegradedLimiterTests {
         assertThat(limiter.admit(key, admission(key), 1, 20_000)).isInstanceOf(QuotaService.Allowed.class);
         assertThat(limiter.admit(key, admission(key), 1, 20_000))
                 .isEqualTo(new QuotaService.Rejected(QuotaService.Reason.UNAVAILABLE, 0, 5_000));
-        // 预算是整个故障期间的，换了一分钟也不重置
+        // 预算是整个窗口的，换了一分钟也不重置
         now.addAndGet(25_000);
         assertThat(limiter.admit(key, admission(key), 1, 20_000)).isInstanceOf(QuotaService.Rejected.class);
     }
@@ -111,15 +112,106 @@ class DegradedLimiterTests {
     }
 
     @Test
-    void whenRedisRecoversTheLocalCountersAndBudgetStartOver() {
+    void flappingRedisDoesNotRefillTheEmergencyBudget() {
+        // 改之前：Redis 每恢复一次，预算清零。断 1 秒、好 1 秒地抖 10 次，就能花 10 份预算
         when(cluster.instances()).thenReturn(1);
-        ApiKeyInfo key = key(4, null, true, null);
-        limiter.admit(key, admission(key), 1, 10);
-        limiter.admit(key, admission(key), 1, 10);
-        assertThat(limiter.admit(key, admission(key), 1, 10)).isInstanceOf(QuotaService.Rejected.class); // 4 × 0.5
+        ApiKeyInfo key = key(1_000, null, true, null);
+        long spent = 0;
+        for (int flap = 0; flap < 10; flap++) {
+            for (int i = 0; i < 5; i++) {
+                if (limiter.admit(key, admission(key), 1, 20_000) instanceof QuotaService.Allowed) {
+                    spent += 20_000;
+                }
+            }
+            now.addAndGet(1_000);
+            limiter.redisHealthy();
+            now.addAndGet(1_000);
+        }
+        assertThat(spent).as("one budget for the whole hour").isEqualTo(100_000);
+        assertThat(meters.counter("gateway.quota.degraded.episodes").count())
+                .as("blips within the recovery period are one outage").isEqualTo(1);
+    }
+
+    @Test
+    void aFlappingOutageStillCountsAsLongAndPausesMeteredKeys() {
+        // 每次只断几秒、中间好几秒：恢复要连续 30 秒没出错，所以计时不清零，30 秒后照样暂停计费请求
+        when(cluster.instances()).thenReturn(1);
+        ApiKeyInfo key = key(1_000, null, true, null);
+        assertThat(limiter.admit(key, admission(key), 1, 1)).isInstanceOf(QuotaService.Allowed.class);
+        for (int i = 0; i < 4; i++) {
+            now.addAndGet(5_000);
+            limiter.redisHealthy();
+            now.addAndGet(5_000);
+            limiter.admit(key, admission(key), 1, 1);
+        }
+        now.addAndGet(1_000); // 第一次失败之后 41 秒
+        assertThat(limiter.admit(key, admission(key), 1, 1))
+                .isEqualTo(new QuotaService.Rejected(QuotaService.Reason.UNAVAILABLE, 0, 5_000));
+    }
+
+    @Test
+    void frequentShortOutagesAddUpWithinTheWindow() {
+        // 每次断 20 秒（不到 30 秒的长故障门槛）、之后好 40 秒（真的恢复了）：一小时里累计超过 2 分钟也暂停
+        when(cluster.instances()).thenReturn(1);
+        ApiKeyInfo key = key(1_000, null, true, null);
+        QuotaService.Decision last = null;
+        for (int outage = 0; outage < 8 && !(last instanceof QuotaService.Rejected); outage++) {
+            for (int s = 0; s <= 20; s += 5) {
+                last = limiter.admit(key, admission(key), 1, 1);
+                now.addAndGet(5_000);
+            }
+            limiter.redisHealthy();
+            now.addAndGet(35_000);
+            limiter.redisHealthy();
+        }
+        assertThat(last).isEqualTo(new QuotaService.Rejected(QuotaService.Reason.UNAVAILABLE, 0, 5_000));
+        assertThat(meters.counter("gateway.quota.degraded.episodes").count()).isGreaterThan(5);
+        assertThat(meters.counter("gateway.quota.degraded.time").count()).isGreaterThanOrEqualTo(100);
+    }
+
+    @Test
+    void aQuietGapWithoutAnySuccessIsNotARecovery() {
+        // 一分钟没有请求，不代表 Redis 好了：没看到过成功（请求或心跳）就还是同一次故障
+        when(cluster.instances()).thenReturn(1);
+        ApiKeyInfo key = key(1_000, null, true, null);
+        limiter.admit(key, admission(key), 1, 1);
+        now.addAndGet(60_000);
+        assertThat(limiter.admit(key, admission(key), 1, 1)).isInstanceOf(QuotaService.Rejected.class);
+    }
+
+    @Test
+    void aFailedHeartbeatRestartsTheRecoveryClock() {
+        when(cluster.instances()).thenReturn(1);
+        ApiKeyInfo key = key(1_000, null, true, null);
+        limiter.admit(key, admission(key), 1, 1);
         limiter.redisHealthy();
-        now.addAndGet(31_000); // 新的一次故障，计时也重新开始
-        assertThat(limiter.admit(key, admission(key), 1, 10)).isInstanceOf(QuotaService.Allowed.class);
+        now.addAndGet(20_000);
+        limiter.redisFailed(); // 心跳失败
+        now.addAndGet(15_000);
+        limiter.redisHealthy();
+        assertThat(limiter.degraded()).as("only 15s healthy since the last failure").isTrue();
+    }
+
+    @Test
+    void afterARealRecoveryTheOutageClockStartsOverButTheBudgetDoesNot() {
+        when(cluster.instances()).thenReturn(1);
+        ApiKeyInfo key = key(1_000, null, true, null);
+        for (int i = 0; i < 5; i++) {
+            limiter.admit(key, admission(key), 1, 20_000); // 用完预算
+        }
+        limiter.redisHealthy(); // 心跳或者请求看到 Redis 好了
+        now.addAndGet(31_000);
+        limiter.redisHealthy(); // 连续 31 秒没出错：真的恢复了
+        assertThat(limiter.degraded()).isFalse();
+        // 新的一次故障：长故障的计时从头开始（不计费的 key 照常放行），但同一小时里预算不再给
+        ApiKeyInfo free = key(1_000, null, false, null);
+        assertThat(limiter.admit(free, admission(free), 1, 0)).isInstanceOf(QuotaService.Allowed.class);
+        assertThat(limiter.admit(key, admission(key), 1, 20_000)).isInstanceOf(QuotaService.Rejected.class);
+        // 下一个小时：新的一份预算
+        limiter.redisHealthy();
+        now.addAndGet(Duration.ofHours(1).toMillis());
+        limiter.redisHealthy();
+        assertThat(limiter.admit(key, admission(key), 1, 20_000)).isInstanceOf(QuotaService.Allowed.class);
     }
 
     @Test

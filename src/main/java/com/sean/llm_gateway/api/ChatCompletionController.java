@@ -26,11 +26,13 @@ import com.sean.llm_gateway.auth.ApiKeyInfo;
 import com.sean.llm_gateway.config.GatewayProperties;
 import com.sean.llm_gateway.metrics.GatewayMetrics;
 import com.sean.llm_gateway.provider.InvalidRequestException;
+import com.sean.llm_gateway.resilience.Bulkhead;
 import com.sean.llm_gateway.provider.ModelRouter;
 import com.sean.llm_gateway.provider.ResolvedRoute;
 import com.sean.llm_gateway.provider.RoutePlan;
 import com.sean.llm_gateway.provider.StreamTranslator;
 import com.sean.llm_gateway.provider.TokenCalibration;
+import com.sean.llm_gateway.provider.UpstreamLatency;
 import com.sean.llm_gateway.quota.Pricing;
 import com.sean.llm_gateway.quota.QuotaService;
 import com.sean.llm_gateway.quota.TokenEstimates;
@@ -81,7 +83,9 @@ public class ChatCompletionController {
                                     UsageLogWriter usageLogWriter, JsonMapper jsonMapper, ErrorResponses errors,
                                     UpstreamHealth upstreamHealth, GatewayMetrics metrics,
                                     GatewayProperties properties, GatewayTracing tracing,
-                                    UsageSettlement settlement) {
+                                    UsageSettlement settlement, Bulkhead bulkhead, UpstreamLatency latency) {
+        this.bulkhead = bulkhead;
+        this.latency = latency;
         this.tracing = tracing;
         this.settlement = settlement;
         this.router = router;
@@ -101,6 +105,8 @@ public class ChatCompletionController {
 
     private final GatewayTracing tracing;
     private final UsageSettlement settlement;
+    private final Bulkhead bulkhead;
+    private final UpstreamLatency latency;
     private final java.time.Duration firstEventTimeout;
     private final java.time.Duration streamIdleTimeout;
 
@@ -108,7 +114,7 @@ public class ChatCompletionController {
     enum Outcome {
         OK, BAD_REQUEST, RATE_LIMITED, UPSTREAM_ERROR_STATUS, UPSTREAM_UNAVAILABLE, UPSTREAM_TIMEOUT,
         UPSTREAM_BROKEN, UPSTREAM_STALLED, CLIENT_ABORT, INTERNAL_ERROR, BILLING_UNAVAILABLE,
-        QUOTA_UNAVAILABLE;
+        QUOTA_UNAVAILABLE, OVERLOADED;
 
         /** 上游是否可能已经产生了输出（需要计费） */
         boolean upstreamMayHaveGenerated() {
@@ -131,6 +137,9 @@ public class ChatCompletionController {
             if (!stats.finished) {
                 finish(stats.end(Outcome.INTERNAL_ERROR, 500));
             }
+            // 舱壁名额最后释放：正常结束、出错、客户端断开（转发循环退出）都会走到这里
+            stats.providerPermit.close();
+            stats.permit.close();
             metrics.requestFinished();
         }
     }
@@ -169,7 +178,7 @@ public class ChatCompletionController {
         //    全都不支持才返回 400，而且不浪费任何一次上游调用
         List<Candidate> candidates = new ArrayList<>();
         String incompatibleReason = null;
-        for (ResolvedRoute route : plan.get().attemptOrder(ThreadLocalRandom.current())) {
+        for (ResolvedRoute route : plan.get().attemptOrder(ThreadLocalRandom.current(), latency)) {
             try {
                 candidates.add(new Candidate(route, route.adapter().buildRequest(request, route, stats.stream)));
             } catch (InvalidRequestException e) {
@@ -181,6 +190,24 @@ public class ChatCompletionController {
             return;
         }
         stats.route = candidates.get(0).route(); // 单价按对外模型名定，所有候选都一样
+
+        // 舱壁：全局和这个 key 的并发名额。放在限流之前：过载时不必再去 Redis 预扣、再退回
+        Bulkhead.Scope[] rejectedBy = new Bulkhead.Scope[1];
+        Bulkhead.Permit permit = bulkhead.enter(stats.key == null ? null : stats.key.id(), rejectedBy);
+        if (permit == null) {
+            response.setHeader("Retry-After", "1");
+            if (rejectedBy[0] == Bulkhead.Scope.KEY) {
+                writeError(response, 429, "requests", "Too many concurrent requests for this key. Retry shortly.",
+                        "concurrency_limit_exceeded");
+                finish(stats.end(Outcome.OVERLOADED, 429));
+            } else {
+                writeError(response, 503, "service_unavailable", "The gateway is overloaded. Retry shortly.",
+                        "gateway_overloaded");
+                finish(stats.end(Outcome.OVERLOADED, 503));
+            }
+            return;
+        }
+        stats.permit = permit;
 
         // 3. 限流和预扣费。放在请求翻译之后：格式错误的请求不该占用额度；
         //    只做一次，和后面切换了几个上游无关
@@ -229,6 +256,16 @@ public class ChatCompletionController {
             if (!breaker.tryAcquirePermission()) {
                 continue; // 这个上游已熔断：直接跳过，不白等超时
             }
+            // 这个上游的并发名额：满了（它变慢了，在途请求堆起来）就换下一个，不让它占满整个网关
+            Bulkhead.Permit providerPermit = bulkhead.provider(candidate.route().providerName());
+            if (providerPermit == null) {
+                breaker.releasePermission();
+                if (last == Attempt.NONE) {
+                    last = Attempt.OVERLOADED;
+                }
+                log.warn("upstream '{}' is at its concurrency limit, trying next", candidate.route().providerName());
+                continue;
+            }
             stats.attempts++;
             long started = System.nanoTime();
             // 每次尝试一个 span：切换上游时，同一个请求下面会有几个并列的尝试，哪个慢、哪个失败一眼可见
@@ -253,6 +290,7 @@ public class ChatCompletionController {
                     breaker.onError(System.nanoTime() - started, TimeUnit.NANOSECONDS,
                             new UpstreamStatusException(status));
                     last = Attempt.errorStatus(candidate.route(), status, errorBody);
+                    latency.recordFailure(candidate.route());
                     attemptSpan.tag("result", "retryable_status").error(new UpstreamStatusException(status));
                     log.warn("upstream '{}' returned {}, trying next", candidate.route().providerName(), status);
                     continue;
@@ -278,6 +316,7 @@ public class ChatCompletionController {
                                 new UpstreamStatusException(200));
                         String why = watchdog.fired() ? watchdog.reason() : "stream ended before its first event";
                         last = Attempt.unavailable(why);
+                        latency.recordFailure(candidate.route());
                         attemptSpan.tag("result", "no_first_event").event(why);
                         log.warn("upstream '{}' {}, trying next", candidate.route().providerName(), why);
                         continue;
@@ -286,18 +325,24 @@ public class ChatCompletionController {
                 }
                 // 200 或客户端错误（400/401/404）：客户端错误是请求本身的问题，换上游也没用，不算上游失败
                 breaker.onSuccess(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+                if (status == 200) { // 客户端错误（400 等）回得快，不代表上游快，不计入延迟
+                    latency.record(candidate.route(), (System.nanoTime() - started) / 1_000_000);
+                }
                 attemptSpan.tag("result", "selected");
+                stats.providerPermit = providerPermit;
                 upstream = response0;
                 stats.route = candidate.route();
                 break;
             } catch (HttpTimeoutException e) {
                 breaker.onError(System.nanoTime() - started, TimeUnit.NANOSECONDS, e);
                 last = Attempt.TIMEOUT;
+                latency.recordFailure(candidate.route());
                 attemptSpan.tag("result", "timeout").error(e);
                 log.warn("upstream '{}' timed out, trying next", candidate.route().providerName());
             } catch (IOException e) {
                 breaker.onError(System.nanoTime() - started, TimeUnit.NANOSECONDS, e);
                 last = Attempt.unavailable(describe(e));
+                latency.recordFailure(candidate.route());
                 attemptSpan.tag("result", "unreachable").error(e);
                 log.warn("upstream '{}' unreachable ({}), trying next", candidate.route().providerName(), describe(e));
             } catch (InterruptedException e) {
@@ -309,6 +354,9 @@ public class ChatCompletionController {
             }
             } finally {
                 attemptSpan.end();
+                if (stats.providerPermit != providerPermit) {
+                    providerPermit.close(); // 没选中这个上游：名额马上还回去；选中的要等转发完
+                }
             }
         }
         if (upstream == null) {
@@ -650,6 +698,7 @@ public class ChatCompletionController {
     private record Attempt(String kind, ResolvedRoute route, int status, byte[] body, String detail) {
         static final Attempt NONE = new Attempt("none", null, 0, null, null);
         static final Attempt TIMEOUT = new Attempt("timeout", null, 0, null, null);
+        static final Attempt OVERLOADED = new Attempt("overloaded", null, 0, null, null);
 
         static Attempt errorStatus(ResolvedRoute route, int status, byte[] body) {
             return new Attempt("status", route, status, body, null);
@@ -688,6 +737,13 @@ public class ChatCompletionController {
             case "unavailable" -> {
                 writeError(response, 502, "upstream_unavailable", "Cannot reach upstream: " + last.detail(), null);
                 finish(stats.end(Outcome.UPSTREAM_UNAVAILABLE, 502));
+            }
+            case "overloaded" -> {
+                // 一次都没尝试：上游都在并发上限（或者熔断）。快速失败
+                response.setHeader("Retry-After", "1");
+                writeError(response, 503, "upstream_unavailable",
+                        "All upstreams for this model are at their concurrency limit", "upstream_overloaded");
+                finish(stats.end(Outcome.OVERLOADED, 503));
             }
             default -> {
                 // 一次都没尝试：所有上游都处于熔断状态。快速失败，不让请求挂着等
@@ -741,6 +797,8 @@ public class ChatCompletionController {
         long firstTokenNanos = -1;
         long endNanos;
         boolean finished;
+        Bulkhead.Permit permit = Bulkhead.NONE;
+        Bulkhead.Permit providerPermit = Bulkhead.NONE;
         ApiKeyInfo key;
         ResolvedRoute route;
         QuotaService.Allowed admission;

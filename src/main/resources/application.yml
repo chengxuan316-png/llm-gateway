@@ -58,6 +58,8 @@ gateway:
   # Redis 每条命令的超时：慢了就降级（见 spring.data.redis.timeout 的说明）
   redis:
     command-timeout: 200ms
+    # 启动时确认 maxmemory-policy 不会单独淘汰在途预扣（见 RedisEvictionCheck）。true：allkeys-* 直接拒绝启动
+    require-safe-eviction: ${GATEWAY_REQUIRE_SAFE_EVICTION:false}
 
   # 本地日志的可靠性（见 docs/billing.md）
   journal:
@@ -75,6 +77,35 @@ gateway:
     max-degraded-duration: 30s  # 超过这么久算长时间故障：计费 key 的请求暂停
     emergency-budget: 100000    # 降级期间每个 key 整个集群最多花 0.1 美元（微美元，按预估费用），按实例数分
     assumed-instances: 3        # 从没连上过 Redis、不知道有几个实例时按这么多算
+    recovery-period: 30s        # Redis 连续 30 秒没出错才算恢复；期间再出错算同一次故障，计时不清零
+    budget-window: 1h           # 应急预算每小时一份，不随故障次数重置：Redis 抖 10 次也只有一份
+    max-degraded-per-window: 2m # 一小时里累计降级超过 2 分钟，也暂停计费请求（频繁的短抖动）
+
+  # 账单交给谁（见 docs/billing.md#可插拔的账单存储kafka）：jdbc 直接写 MySQL（默认）；kafka 交给 Kafka，由消费者写 MySQL
+  usage:
+    sink: ${GATEWAY_USAGE_SINK:jdbc}
+    kafka:
+      bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+      topic: llm-gateway-usage
+      partitions: 6
+      replication-factor: ${KAFKA_REPLICATION_FACTOR:1}   # 生产环境 3，配合 min.insync.replicas=2
+      send-timeout: 10s          # 发不出去就重试（账单还在本地日志里）
+      consume: true              # 本实例也消费、写 MySQL；关掉就单独部署写库服务
+      group: llm-gateway-usage-writer
+
+  # 动态模型路由：管理接口 /admin/models 改的路由存在数据库，覆盖下面的 models（见 docs/routing.md）
+  routing:
+    refresh-interval: 5s  # 发布订阅通知丢了时，最多这么久追上别的实例做的修改
+
+  # 并发隔离（舱壁，见 Bulkhead 和 docs/bulkhead.md）：同时在途的请求数上限
+  bulkhead:
+    enabled: true
+    global: 2000          # 整个实例
+    per-key: 200          # 每个 key：一个租户占不满整个网关
+    per-provider: 500     # 每个上游（没单独配置的）：一个上游变慢，只堆满它自己的名额
+    providers: {}         # 按上游单独配置，比如 openai: 500、deepseek: 300、anthropic: 200
+    max-wait: 50ms        # 拿不到名额最多等多久
+    max-queue: 200        # 最多排多少个，满了直接拒绝
 
   # 管理接口（创建/禁用 key）的口令。不设置就关闭管理接口
   admin-token: ${GATEWAY_ADMIN_TOKEN:}
@@ -191,3 +222,7 @@ gateway:
       # 客户端自己传了 reasoning_effort 就以客户端为准
       request-defaults:
         reasoning_effort: none
+
+logging:
+  level:
+    org.apache.kafka: WARN   # Kafka 客户端启动时把全部配置打成 INFO，几百行
