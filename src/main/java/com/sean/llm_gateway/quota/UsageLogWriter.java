@@ -451,7 +451,19 @@ public class UsageLogWriter {
                     Thread.sleep(idlePoll);
                     continue;
                 }
-                List<UsageRecord> records = withoutConflictingDuplicates(batch.records());
+                List<UsageRecord> records;
+                try {
+                    records = withoutConflictingDuplicates(batch);
+                } catch (UncheckedIOException e) {
+                    // 冲突的记录挪不出去：不能推进检查点（推进了它们就既不在库里、也不在隔离文件里），稍后整批重试
+                    log.error("could not set aside conflicting usage records, retrying in {}ms: {}", backoff, e.getMessage());
+                    if (stopping) {
+                        return;
+                    }
+                    Thread.sleep(backoff);
+                    backoff = Math.min(backoff * 2, MAX_BACKOFF_MILLIS);
+                    continue;
+                }
                 try {
                     if (sink == null) {
                         UsageLogRepository.Saved saved = repository.saveBatch(records, batch.settledEarlier());
@@ -679,26 +691,36 @@ public class UsageLogWriter {
      * 全部挪到 conflicting-duplicates.jsonl 留给人工处理、计数告警，其余照常写。
      * 不挪走的话 saveBatch 每次都拒绝这一批，写库线程从同一个位置无限重试，后面的账单全部卡住。
      */
-    private List<UsageRecord> withoutConflictingDuplicates(List<UsageRecord> records) {
-        UsageLogRepository.Deduped deduped = UsageLogRepository.dedupe(records);
-        if (deduped.conflicts().isEmpty()) {
-            return deduped.kept();
+    private List<UsageRecord> withoutConflictingDuplicates(Batch batch) {
+        UsageLogRepository.Deduped deduped = UsageLogRepository.dedupe(batch.records());
+        if (deduped.conflicts().isEmpty() || batch.end().equals(parkedThrough)) {
+            return deduped.kept(); // 没有冲突；或者这一批的冲突上一轮已经挪出去了（写库失败在重试）
         }
+        // 先确认落盘，再算挪走：写不进、刷不下去都抛出去，调用方不推进检查点
+        StringBuilder lines = new StringBuilder();
+        for (UsageRecord r : deduped.conflicts()) {
+            lines.append(json.writeValueAsString(r)).append('\n');
+        }
+        try (java.nio.channels.FileChannel file = java.nio.channels.FileChannel.open(
+                journal.dir().resolve("conflicting-duplicates.jsonl"),
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
+            java.nio.ByteBuffer bytes = java.nio.ByteBuffer.wrap(lines.toString().getBytes(StandardCharsets.UTF_8));
+            while (bytes.hasRemaining()) {
+                file.write(bytes);
+            }
+            file.force(true);
+        } catch (IOException io) {
+            throw new UncheckedIOException(io);
+        }
+        parkedThrough = batch.end();
         conflictingDuplicates.increment(deduped.conflicts().size());
         log.error("{} usage records share a request ID but disagree on the charge; moved to conflicting-duplicates.jsonl: {}",
                 deduped.conflicts().size(), deduped.conflicts().stream().map(UsageRecord::requestId).distinct().toList());
-        try {
-            StringBuilder lines = new StringBuilder();
-            for (UsageRecord r : deduped.conflicts()) {
-                lines.append(json.writeValueAsString(r)).append('\n');
-            }
-            Files.write(journal.dir().resolve("conflicting-duplicates.jsonl"), lines.toString().getBytes(StandardCharsets.UTF_8),
-                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-        } catch (IOException io) {
-            log.error("could not save the conflicting records either", io);
-        }
         return deduped.kept();
     }
+
+    /** 冲突记录已经挪出去的那一批的结束位置：写库失败重试同一批时不重复挪 */
+    private Position parkedThrough;
 
     /** 坏行不能卡住后面所有记录：原样存到一边留给人工处理，继续往下读 */
     private Line setAside(byte[] bytes, int start, int length, Position at, Counter counter, String why) {

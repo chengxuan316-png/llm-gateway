@@ -264,8 +264,11 @@ python3 eval/token_estimate.py --admin-token "$GATEWAY_ADMIN_TOKEN" --models gpt
 - **批次内部的重复 request_id**：数据库里已有的 ID 由 `saveBatch` 过滤，但同一批里两条相同的新 ID 一起插入会撞唯一索引、整批回滚，
   撞唯一索引又被当成可重试，结果同一批永远写不进去、分区卡住（review 实测：重试三次，记录数一直是 0）。现在入库前先在批内去重：
   计费内容（key、是否计费、模型、token 数、费用）相同的只留一条；不同的不知道哪条对，全部挑出来送死信并告警（`gateway_usage_conflicting_duplicates_total`），
-  同一批其余的照常写。不经过 Kafka 的写库线程做同样的去重，冲突的记录挪到本地日志目录下的 `conflicting-duplicates.jsonl`。
-  另外同一条消息连续撞唯一索引超过 3 次也送死信，不再无限重试；
+  同一批其余的照常写。不经过 Kafka 的写库线程做同样的去重，冲突的记录挪到本地日志目录下的 `conflicting-duplicates.jsonl`：
+  先追加并 fsync 确认落盘，才算挪走；写不进就不推进检查点、整批稍后重试（否则这些记录既不在库里、也不在隔离文件里）。
+  另外同一条消息连续撞唯一索引超过 3 次也送死信，不再无限重试。重试次数按分区分别记：共用一个计数器时，两个分区交替失败会互相清零，谁都到不了上限；
+- **消费线程自己出意外**（客户端异常、拿不到元数据）：关掉客户端、退避后重建，继续消费（`gateway_usage_kafka_consumer_restarts_total`）；
+  线程真的退出了，`isRunning()` 如实返回 false、`gateway_usage_kafka_consumer_running` 变 0，`start()` 能重新拉起；
 - **至少一次 + 幂等**：重发（发送其实成功了、等确认超时）和重复消费（写完库、提交位移之前崩了）都会让同一批到 MySQL 两次，
   `saveBatch` 按 `request_id` 去重、唯一索引兜底，结算结果按版本标记，重复执行结果一样；
 - **对账不受影响**：账单晚一点进 MySQL，期间如果余额被重建（充值），入库时版本落后，照样标成待对账补进新余额。只是对账会多一些。

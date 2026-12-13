@@ -156,6 +156,49 @@ class UsageLogWriterTests {
     }
 
     @Test
+    void ifTheConflictingRecordsCannotBeSetAsideTheCheckpointStaysWhereItIs() throws Exception {
+        // 改之前：隔离文件写不进只打日志，检查点照样推进；重启后冲突记录既不在库里，也不在隔离文件里
+        Files.createDirectories(dir.resolve("conflicting-duplicates.jsonl")); // 占住文件名：写入必然失败
+        repository.down = true;
+        UsageLogWriter writer = start(1 << 20);
+        UsageRecord bill = record();
+        UsageRecord sameIdOtherCost = new UsageRecord(bill.requestId(), 7, true, "gpt-test", "stub", false, 200, "OK",
+                3, 1, false, 999, 120, 450, LocalDateTime.of(2026, 12, 10, 20, 0));
+        UsageRecord other = record();
+        writer.submit(bill);
+        writer.submit(sameIdOtherCost);
+        writer.submit(other);
+        repository.down = false;
+
+        Thread.sleep(500);
+        assertThat(repository.saved).as("the whole batch waits").isEmpty();
+        writer.crashForTest();
+
+        Files.delete(dir.resolve("conflicting-duplicates.jsonl")); // 磁盘好了；重启
+        start(1 << 20);
+        await(() -> repository.saved.containsKey(other.requestId()));
+        assertThat(repository.saved).containsOnlyKeys(other.requestId());
+        assertThat(Files.readAllLines(dir.resolve("conflicting-duplicates.jsonl")))
+                .hasSize(2).allMatch(line -> line.contains(bill.requestId()));
+    }
+
+    @Test
+    void retryingADatabaseWriteDoesNotSetTheSameConflictsAsideTwice() throws Exception {
+        repository.down = true;
+        UsageLogWriter writer = start(1 << 20);
+        UsageRecord bill = record();
+        writer.submit(bill);
+        writer.submit(new UsageRecord(bill.requestId(), 7, true, "gpt-test", "stub", false, 200, "OK",
+                3, 1, false, 999, 120, 450, LocalDateTime.of(2026, 12, 10, 20, 0)));
+        UsageRecord other = record();
+        writer.submit(other);
+        await(() -> repository.calls.get() >= 3); // 数据库挂着：同一批已经重试了几次
+        repository.down = false;
+        await(() -> repository.saved.containsKey(other.requestId()));
+        assertThat(Files.readAllLines(dir.resolve("conflicting-duplicates.jsonl"))).hasSize(2);
+    }
+
+    @Test
     void legacySpillFilesAreImported() throws Exception {
         Path legacy = dir.resolveSibling(dir.getFileName() + "-legacy");
         Files.createDirectories(legacy);

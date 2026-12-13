@@ -49,6 +49,9 @@ docker compose --profile monitoring up -d     # MySQL、Redis、Prometheus（:90
 | `gateway_usage_kafka_sent_total` / `_consumed_total` | counter | unit | 账单经 Kafka 时发出 / 消费的批次和条数 |
 | `gateway_usage_kafka_consume_failures_total` | counter | | 消费者写库失败（会重试） |
 | `gateway_usage_kafka_dead_letters_total` | counter | | 读不懂、转到死信 topic 的批次，大于 0 必须人工处理 |
+| `gateway_usage_conflicting_duplicates_total` | counter | | 同一个 request_id、计费内容不同的记录（已送死信或挪到 `conflicting-duplicates.jsonl`），大于 0 必须人工处理 |
+| `gateway_usage_kafka_consumer_restarts_total` | counter | | 消费线程出意外、重建客户端的次数 |
+| `gateway_usage_kafka_consumer_running` | gauge | | 1 正在消费；0 表示消费线程已经退出 |
 
 以及 Spring Boot 自带的 JVM、Tomcat、HikariCP 连接池指标。
 
@@ -102,3 +105,5 @@ TRACING_EXPORT=true ./mvnw spring-boot:run    # 默认不导出：没开 Tempo �
 | 舱壁在拒绝 | `sum by (scope, name) (increase(gateway_bulkhead_rejected_total[5m])) > 0` |
 | 路由表各实例不一致 | `max(gateway_routing_version) - min(gateway_routing_version) > 0`（持续 1 分钟） |
 | 账单进了死信 | `increase(gateway_usage_kafka_dead_letters_total[5m]) > 0` |
+| 冲突的重复账单 | `increase(gateway_usage_conflicting_duplicates_total[5m]) > 0` |
+| Kafka 消费者停了 | `min(gateway_usage_kafka_consumer_running) == 0` |

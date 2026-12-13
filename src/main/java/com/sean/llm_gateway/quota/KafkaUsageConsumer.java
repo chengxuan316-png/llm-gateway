@@ -99,6 +99,7 @@ public class KafkaUsageConsumer implements SmartLifecycle {
     private final Counter failures;
     private final Counter deadLetters;
     private final Counter conflicts;
+    private final Counter restarts;
     private final String deadLetterTopic;
     private volatile long backoffMillis = 200;
     private volatile boolean running;
@@ -135,6 +136,10 @@ public class KafkaUsageConsumer implements SmartLifecycle {
         this.conflicts = Counter.builder("gateway.usage.conflicting.duplicates")
                 .description("usage records sharing a request ID with different charges, set aside for a person")
                 .register(meters);
+        this.restarts = Counter.builder("gateway.usage.kafka.consumer.restarts")
+                .description("times the consumer hit an unexpected error and rebuilt its Kafka clients").register(meters);
+        io.micrometer.core.instrument.Gauge.builder("gateway.usage.kafka.consumer.running", this, k -> k.running ? 1 : 0)
+                .register(meters);
         this.deadLetterTopic = topic + ".dlq";
     }
 
@@ -143,7 +148,38 @@ public class KafkaUsageConsumer implements SmartLifecycle {
         this.backoffMillis = millis;
     }
 
+    /**
+     * 消费线程的主循环：客户端出了意外（不是 stop() 叫醒的）就关掉、退避后重建，只要还在运行就一直消费。
+     * 万一连这里都没兜住（Error），线程退出前把 running 改回 false：isRunning() 如实反映状态，start() 能再拉起来。
+     */
     private void run() {
+        long restartBackoff = backoffMillis;
+        try {
+            while (running) {
+                try {
+                    session();
+                    restartBackoff = backoffMillis;
+                } catch (WakeupException e) {
+                    // stop() 叫醒的：下一轮 while 判断 running 退出
+                } catch (RuntimeException e) {
+                    restarts.increment();
+                    log.error("Kafka usage consumer failed, restarting in {}ms", restartBackoff, e);
+                    sleep(restartBackoff);
+                    restartBackoff = Math.min(restartBackoff * 2, MAX_BACKOFF_MILLIS);
+                }
+            }
+        } finally {
+            synchronized (this) {
+                if (worker == Thread.currentThread()) { // stop() 之后马上 start() 的新线程不受影响
+                    running = false;
+                    consumer = null;
+                    worker = null;
+                }
+            }
+        }
+    }
+
+    private void session() {
         Properties producerProps = new Properties();
         producerProps.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, props.get(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG));
         producerProps.put(ProducerConfig.ACKS_CONFIG, "all");
@@ -154,20 +190,19 @@ public class KafkaUsageConsumer implements SmartLifecycle {
             consumer = c;
             c.subscribe(List.of(topic));
             consume(c, dlq);
-        } catch (WakeupException e) {
-            // stop() 叫醒的
-        } catch (RuntimeException e) {
-            log.error("Kafka usage consumer stopped", e);
         } finally {
             consumer = null;
         }
     }
 
+    /** 一个分区上正在重试的那条消息：位移，和它连续撞唯一索引的次数。每个分区各记各的 */
+    private record Retry(long offset, int duplicateKeyFailures) {
+    }
+
     private void consume(Consumer<String, byte[]> c, Producer<String, byte[]> dlq) {
         long backoff = backoffMillis;
-        TopicPartition failedPartition = null;
-        long failedOffset = -1;
-        int duplicateKeyFailures = 0;
+        // 按分区记：两个分区交替失败时共用一个计数器，会互相清零，谁都到不了上限（review 实测各试了 6 次、死信 0 条）
+        Map<TopicPartition, Retry> retries = new java.util.HashMap<>();
         while (running) {
             ConsumerRecords<String, byte[]> polled = c.poll(Duration.ofMillis(500));
             for (TopicPartition partition : polled.partitions()) {
@@ -176,23 +211,22 @@ public class KafkaUsageConsumer implements SmartLifecycle {
                         try {
                             apply(message, partition, dlq);
                         } catch (RuntimeException e) {
-                            boolean sameMessage = partition.equals(failedPartition) && message.offset() == failedOffset;
+                            Retry previous = retries.get(partition);
+                            int duplicates = previous != null && previous.offset() == message.offset()
+                                    ? previous.duplicateKeyFailures() : 0;
                             if (e instanceof org.springframework.dao.DuplicateKeyException) {
-                                duplicateKeyFailures = sameMessage ? duplicateKeyFailures + 1 : 1;
+                                duplicates++;
                             }
-                            boolean stuckOnDuplicates = e instanceof org.springframework.dao.DuplicateKeyException
-                                    && duplicateKeyFailures > MAX_DUPLICATE_KEY_RETRIES;
+                            boolean stuckOnDuplicates = duplicates > MAX_DUPLICATE_KEY_RETRIES;
                             if (recoverable(e) && !stuckOnDuplicates) {
-                                failedPartition = partition;
-                                failedOffset = message.offset();
+                                retries.put(partition, new Retry(message.offset(), duplicates));
                                 throw e; // 数据库的问题：下面退回位移重试
                             }
                             deadLetter(dlq, partition, message, message.value(), e);
                         }
                         c.commitSync(Map.of(partition, new OffsetAndMetadata(message.offset() + 1)));
                         backoff = backoffMillis;
-                        failedPartition = null;
-                        duplicateKeyFailures = 0;
+                        retries.remove(partition);
                     } catch (WakeupException e) {
                         throw e;
                     } catch (RuntimeException e) {
@@ -358,15 +392,20 @@ public class KafkaUsageConsumer implements SmartLifecycle {
     }
 
     @Override
-    public synchronized void stop() {
-        running = false;
-        Consumer<String, byte[]> c = consumer;
-        if (c != null) {
-            c.wakeup();
+    public void stop() {
+        Thread w;
+        synchronized (this) {
+            running = false;
+            Consumer<String, byte[]> c = consumer;
+            if (c != null) {
+                c.wakeup();
+            }
+            w = worker;
         }
-        if (worker != null) {
+        if (w != null) {
+            w.interrupt(); // 可能正在退避睡眠
             try {
-                worker.join(10_000);
+                w.join(10_000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }

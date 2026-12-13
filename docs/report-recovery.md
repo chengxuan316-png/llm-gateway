@@ -102,10 +102,15 @@
 | 消息读不懂（坏 JSON、`{}`、`null`、缺字段） | 写库前结构校验，原样转死信（带原因和原位置），跳过继续 | `anUnreadableBatchGoesToTheDeadLetterTopicAndDoesNotBlockThePartition`（24 条坏消息后的真账单照常入库） |
 | 数据库不可用 | 退回位移、退避重试，不送死信 | `aDatabaseOutageRewindsTheOffsetAndTheBatchIsWrittenOnceTheDatabaseIsBack` |
 | 死信也发不出去 | 不跳过，整条重试 | `ifTheDeadLetterTopicIsDownTheMessageIsNotSkipped` |
-| 同一批里同一个 request_id 出现两次 | 计费内容相同留一条；不同（金额、key 不一样）的全部转死信，其余照常写；同一条消息连续撞唯一索引 3 次以上也转死信 | `theSameBillTwiceInOneBatchIsWrittenOnce`、`conflictingCopiesOfOneRequestGoToTheDeadLetterTopicAndTheRestIsWritten`、`aMessageThatKeepsHittingTheUniqueIndexIsEventuallyParked` |
+| 同一批里同一个 request_id 出现两次 | 计费内容相同留一条；不同（金额、key 不一样）的全部转死信，其余照常写；同一条消息连续撞唯一索引 3 次以上也转死信，次数按分区分别记 | `theSameBillTwiceInOneBatchIsWrittenOnce`、`conflictingCopiesOfOneRequestGoToTheDeadLetterTopicAndTheRestIsWritten`、`aMessageThatKeepsHittingTheUniqueIndexIsEventuallyParked`、`retryCountsAreKeptPerPartition` |
+| 消费线程出意外 | 重建客户端继续消费；线程真的退出时如实报告、可以重新启动 | `anUnexpectedClientFailureRebuildsTheClientsAndCarriesOn`、`ifTheThreadDiesItSaysSoAndCanBeStartedAgain` |
 
 批内重复 ID 这一条是 review 实测出来的：改之前两条相同 ID 的新账单一起插入撞唯一索引、整批回滚，撞唯一索引又被当成可以重试，
-消费者无限重试、整个分区卡住，记录数一直是 0。同一个修复也加在了不经过 Kafka 的写库线程上（冲突的记录挪到 `conflicting-duplicates.jsonl`）。
+消费者无限重试、整个分区卡住，记录数一直是 0。同一个修复也加在了不经过 Kafka 的写库线程上（冲突的记录挪到 `conflicting-duplicates.jsonl`，fsync 确认之后才推进检查点：
+`ifTheConflictingRecordsCannotBeSetAsideTheCheckpointStaysWhereItIs`；写库重试时不重复挪：`retryingADatabaseWriteDoesNotSetTheSameConflictsAsideTwice`）。
+
+下面三个问题也是 review 实测出来的：两个分区交替失败时共用的重试计数互相清零（各试 6 次、死信 0 条）；
+隔离文件写不进时检查点照样推进（重启后冲突记录两头都没有）；消费线程意外退出后 `isRunning()` 仍是 true、`start()` 拉不起来。
 
 ## 8. 并发与竞态
 

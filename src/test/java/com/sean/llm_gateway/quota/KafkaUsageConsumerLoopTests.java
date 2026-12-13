@@ -53,10 +53,22 @@ class KafkaUsageConsumerLoopTests {
     private final UsageLogRepository repository = mock(UsageLogRepository.class);
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private final QuotaService quota = mock(QuotaService.class);
+    /** 测试可以让"建 Kafka 客户端"失败：模拟客户端出意外 */
+    private final java.util.concurrent.atomic.AtomicReference<java.util.function.Supplier<RuntimeException>> clientFailure =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private final java.util.concurrent.atomic.AtomicReference<Error> clientError = new java.util.concurrent.atomic.AtomicReference<>();
     private final KafkaUsageConsumer consumer = new KafkaUsageConsumer(repository, quota, JSON,
             meters, "mock:9092", "usage", "g", new KafkaUsageConsumer.Clients() {
                 @Override
                 public Consumer<String, byte[]> consumer(Properties props) {
+                    Error error = clientError.getAndSet(null);
+                    if (error != null) {
+                        throw error;
+                    }
+                    var failure = clientFailure.getAndSet(null);
+                    if (failure != null) {
+                        throw failure.get();
+                    }
                     return kafka;
                 }
 
@@ -220,6 +232,47 @@ class KafkaUsageConsumerLoopTests {
         assertThat(dlq.history()).isEmpty();
     }
 
+    @Test
+    void retryCountsAreKeptPerPartition() throws Exception {
+        // 两个分区各有一条一直撞唯一索引的消息，轮流失败。共用一个计数器时会互相清零，谁都到不了上限
+        when(repository.saveBatch(anyList(), anyMap())).thenThrow(new DuplicateKeyException("Duplicate entry"));
+        TopicPartition other = new TopicPartition("usage", 1);
+        consumer.backoffMillis(5);
+        kafka.schedulePollTask(() -> {
+            kafka.rebalance(List.of(PARTITION, other));
+            kafka.updateBeginningOffsets(Map.of(PARTITION, 0L, other, 0L));
+            kafka.addRecord(new ConsumerRecord<>("usage", 0, 0, "a", batch(record("p0", 1, 10))));
+            kafka.addRecord(new ConsumerRecord<>("usage", 1, 0, "b", batch(record("p1", 1, 10))));
+        });
+        consumer.start();
+        await(() -> committed() == 1 && committed(other) == 1);
+        assertThat(dlq.history()).hasSize(2);
+        verify(repository, times(2 * (KafkaUsageConsumer.MAX_DUPLICATE_KEY_RETRIES + 1))).saveBatch(anyList(), anyMap());
+    }
+
+    @Test
+    void anUnexpectedClientFailureRebuildsTheClientsAndCarriesOn() throws Exception {
+        when(repository.saveBatch(anyList(), anyMap())).thenReturn(new UsageLogRepository.Saved(1, Map.of()));
+        clientFailure.set(() -> new org.apache.kafka.common.KafkaException("broker metadata unavailable"));
+        start(batch(record("l", 1, 10)));
+        await(() -> committed() == 1);
+        assertThat(meters.counter("gateway.usage.kafka.consumer.restarts").count()).isEqualTo(1);
+        assertThat(consumer.isRunning()).isTrue();
+    }
+
+    @Test
+    void ifTheThreadDiesItSaysSoAndCanBeStartedAgain() throws Exception {
+        clientError.set(new OutOfMemoryError("simulated"));
+        consumer.start();
+        await(() -> !consumer.isRunning());
+        assertThat(meters.get("gateway.usage.kafka.consumer.running").gauge().value()).isZero();
+
+        when(repository.saveBatch(anyList(), anyMap())).thenReturn(new UsageLogRepository.Saved(1, Map.of()));
+        start(batch(record("m", 1, 10)));
+        await(() -> committed() == 1);
+        assertThat(consumer.isRunning()).isTrue();
+    }
+
     // ------------------------------------------------------------------
 
     private List<List<UsageRecord>> captureWrites() {
@@ -245,8 +298,12 @@ class KafkaUsageConsumerLoopTests {
     }
 
     private long committed() {
-        var offsets = kafka.committed(Set.of(PARTITION));
-        return offsets.get(PARTITION) == null ? 0 : offsets.get(PARTITION).offset();
+        return committed(PARTITION);
+    }
+
+    private long committed(TopicPartition partition) {
+        var offsets = kafka.committed(Set.of(partition));
+        return offsets.get(partition) == null ? 0 : offsets.get(partition).offset();
     }
 
     private static byte[] batch(UsageRecord... records) {
