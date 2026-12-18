@@ -1,8 +1,8 @@
-# Dependency inventory
+# 依赖清单
 
-This snapshot records license metadata from a local build. It does not grant redistribution rights. Review the upstream license files for the exact versions you ship. Packages and runtime images are fetched separately.
+本清单记录了本地构建时读取的许可信息，不授予再分发权。请按实际分发的版本核对上游许可文件。依赖包和运行时镜像需单独获取。下表保留软件包名和许可声明原文，便于查证。
 
-| Ecosystem | Package | Version | Declared license |
+| 包管理体系 | 软件包 | 版本 | 声明的许可证 |
 | --- | --- | --- | --- |
 | Maven | HdrHistogram | 2.2.2 | Public Domain, per Creative Commons CC0 / BSD-2-Clause |
 | Maven | HikariCP | 7.1.0 | The Apache Software License, Version 2.0 |
