@@ -25,6 +25,7 @@ Usage (repo root):
 Logs and cluster/out/report.json go to cluster/out/. Exit code 1 if any check fails.
 """
 
+import secrets
 import argparse
 import asyncio
 import glob
@@ -44,7 +45,7 @@ import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "cluster" / "out"
-ADMIN_TOKEN = "cluster-admin"
+ADMIN_TOKEN = secrets.token_hex(32)
 REDIS = "llm-gateway-redis-1"
 MYSQL = "llm-gateway-mysql-1"
 NGINX = "http://localhost:8088"
@@ -74,7 +75,7 @@ def sh(*args: str) -> str:
 
 
 def sql(query: str) -> List[List[str]]:
-    out = sh("docker", "exec", MYSQL, "mysql", "-ugateway", "-pgateway", "llm_gateway", "-N", "-B", "-e", query)
+    out = sh("docker", "exec", MYSQL, "sh", "-c", 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -ugateway llm_gateway -N -B -e "$1"', "sh", query)
     return [line.split("\t") for line in out.splitlines() if line]
 
 

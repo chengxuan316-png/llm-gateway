@@ -37,7 +37,7 @@ DURATION=${DURATION:-40}
 WARMUP=${WARMUP:-10}
 SOAK=${SOAK:-0}
 METERED=${METERED:-0}
-ADMIN=bench-admin
+ADMIN=$(openssl rand -hex 32)
 RESULTS=bench/threads-matrix.csv
 MACHINE=${MACHINE:-"$(nproc)vcpu-$(uname -s)"}
 

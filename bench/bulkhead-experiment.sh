@@ -19,7 +19,7 @@ SLOW_C=${SLOW_C:-500}
 SLOW_LIMIT=${SLOW_LIMIT:-150}
 FAST_C=${FAST_C:-100}
 DURATION=${DURATION:-30}
-ADMIN=bench-admin
+ADMIN=$(openssl rand -hex 32)
 RESULTS=bench/bulkhead.csv
 
 for PORT in 8080 9000 9001; do

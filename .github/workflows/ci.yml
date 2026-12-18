@@ -146,9 +146,10 @@ jobs:
       - name: Start MySQL, Redis and the gateway
         if: env.HAS_TOKEN == 'true'
         run: |
+          sh init-env.sh
           docker compose up -d --wait mysql redis
           ./mvnw -B -q package -DskipTests
-          GATEWAY_ADMIN_TOKEN=e2e-admin nohup java -jar target/llm-gateway-0.0.1-SNAPSHOT.jar > gateway.log 2>&1 &
+          nohup java -jar target/llm-gateway-0.0.1-SNAPSHOT.jar > gateway.log 2>&1 &
           for _ in $(seq 1 90); do curl -sf -o /dev/null localhost:8080/actuator/health && exit 0; sleep 1; done
           echo "gateway did not become healthy"; tail -80 gateway.log; exit 1
 
@@ -159,8 +160,10 @@ jobs:
         working-directory: travel/backend
         env:
           GATEWAY_URL: http://localhost:8080
-          GATEWAY_ADMIN_TOKEN: e2e-admin
-        run: python ../e2e/gateway_failover.py
+        run: |
+          GATEWAY_ADMIN_TOKEN=$(sed -n 's/^GATEWAY_ADMIN_TOKEN=//p' ../../.env)
+          export GATEWAY_ADMIN_TOKEN
+          python ../e2e/gateway_failover.py
 
       - name: Gateway log
         if: failure() && env.HAS_TOKEN == 'true'

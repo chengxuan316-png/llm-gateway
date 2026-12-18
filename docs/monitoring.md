@@ -5,7 +5,7 @@ docker compose --profile monitoring up -d     # MySQL、Redis、Prometheus（:90
 ./mvnw spring-boot:run
 ```
 
-打开 http://localhost:3000 ，看板 **LLM Gateway** 已经自动加载（免登录只读；管理员 admin/admin）。
+打开 http://localhost:3000 ，看板 **LLM Gateway** 已经自动加载（免登录只读；管理员密码见本机 .env 的 GRAFANA_ADMIN_PASSWORD）。
 
 ![grafana](grafana.png)
 

@@ -51,11 +51,12 @@ The [Smart Travel Itinerary Planner](https://github.com/chengxuan316-png/smart-t
 
 ## Quick start
 
-Use JDK 21, Docker Compose v2, `curl` and `jq`. The Maven wrapper is included. Run the commands from the repository root on a trusted development machine. The mock upstream requires no provider account.
+Use JDK 21, Docker Compose v2, `openssl`, `curl` and `jq`. The Maven wrapper is included. Run the commands from the repository root on a trusted development machine. The mock upstream requires no provider account.
 
 **Terminal 1 — start MySQL, Redis and the mock provider**
 
 ```bash
+sh init-env.sh
 docker compose up -d --wait mysql redis
 java mock/MockLlm.java
 ```
@@ -63,7 +64,7 @@ java mock/MockLlm.java
 **Terminal 2 — start the gateway**
 
 ```bash
-GATEWAY_ADMIN_TOKEN=local-demo-only ./mvnw spring-boot:run
+./mvnw spring-boot:run
 ```
 
 **Terminal 3 — create a virtual key and stream a response**
@@ -71,8 +72,9 @@ GATEWAY_ADMIN_TOKEN=local-demo-only ./mvnw spring-boot:run
 ```bash
 curl -fsS http://localhost:8080/actuator/health
 
+ADMIN=$(sed -n 's/^GATEWAY_ADMIN_TOKEN=//p' .env)
 KEY=$(curl -fsS http://localhost:8080/admin/keys \
-  -H 'X-Admin-Token: local-demo-only' \
+  -H "X-Admin-Token: $ADMIN" \
   -H 'Content-Type: application/json' \
   -d '{"name":"demo","rpmLimit":60,"balanceUsd":5}' | jq -er '.key')
 
@@ -84,9 +86,12 @@ curl -fsSN http://localhost:8080/v1/chat/completions \
 
 Expect a sequence of `data:` events ending in `[DONE]`. This exercises the Anthropic adapter through the OpenAI endpoint. The creation response returns the plaintext key once. The sample balance is local test credit.
 
-Open the [admin console](http://localhost:8080/console) with the demo admin token to inspect usage. Stop both Java processes with Ctrl+C, then run `docker compose down`. Keep the sample credentials and exposed development ports on a trusted network.
+Open the [admin console](http://localhost:8080/console) with `GATEWAY_ADMIN_TOKEN` from your private `.env` to inspect usage. Stop both Java processes with Ctrl+C, then run `docker compose down`. The host process and Compose ports default to loopback. Keep this setup private.
 
 ## Configuration
+
+[init-env.sh](init-env.sh) generates a private `.env` from [.env.example](.env.example) once. Compose and the host JVM read this file from the repository root. Environment variables take precedence. Keep the file private and use unquoted values. The MySQL and Grafana passwords initialize **new volumes only**. For an existing installation, back up the volumes and update the stored account passwords before switching configuration. Preserve the same journal directory across restarts.
+
 
 The [application configuration](src/main/resources/application.yml) defines the initial aliases. Clients can list models with `GET /v1/models` and send streaming or non-streaming requests to `POST /v1/chat/completions`.
 
@@ -136,7 +141,7 @@ Use an isolated environment for [fault injection](chaos/run.py) and [multi-insta
 
 ## Documentation
 
-The detailed engineering reports are in Chinese.
+See [third-party notices](THIRD_PARTY.md) and the [runtime dependency inventory](DEPENDENCIES.md) before distribution. The detailed engineering reports are in Chinese.
 
 | Topic | References |
 | --- | --- |

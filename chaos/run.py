@@ -21,6 +21,7 @@ Usage (from the repo root, after ./mvnw -DskipTests package and docker compose u
 Logs and a JSON report go to chaos/out/<scenario>/.
 """
 
+import secrets
 import argparse
 import asyncio
 import glob
@@ -39,7 +40,7 @@ from typing import Dict, List, Optional
 import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
-ADMIN_TOKEN = "chaos-admin"
+ADMIN_TOKEN = secrets.token_hex(32)
 REDIS = "llm-gateway-redis-1"
 MYSQL = "llm-gateway-mysql-1"
 MODEL = "mock-gpt-ha"
@@ -98,7 +99,7 @@ def sh(*args: str) -> str:
 
 
 def sql(query: str) -> List[List[str]]:
-    out = sh("docker", "exec", MYSQL, "mysql", "-ugateway", "-pgateway", "llm_gateway", "-N", "-B", "-e", query)
+    out = sh("docker", "exec", MYSQL, "sh", "-c", 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -ugateway llm_gateway -N -B -e "$1"', "sh", query)
     return [line.split("\t") for line in out.splitlines() if line]
 
 
@@ -357,8 +358,10 @@ def main() -> int:
             appended = metric(port, "gateway_usage_journal_append_seconds")
             quantiles = {k: v * 1e6 for k, v in appended.items() if "quantile" in k}
             if quantiles:
+                marker = 'quantile="'
+                quote = '"'
                 run.log(f"journal append on {name} (µs): " + ", ".join(
-                    f"p{float(k.split('quantile=\"')[1].split('\"')[0]) * 100:g} {v:.0f}" for k, v in sorted(quantiles.items())))
+                    f"p{float(k.split(marker, 1)[1].split(quote, 1)[0]) * 100:g} {v:.0f}" for k, v in sorted(quantiles.items())))
         if run.procs["b"].poll() is not None:
             run.log("instance b is down at the end of the load")
         settle(run, [k["id"] for k in keys])

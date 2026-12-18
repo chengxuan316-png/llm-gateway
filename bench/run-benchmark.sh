@@ -16,7 +16,7 @@ MODE=${1:?usage: bench/run-benchmark.sh virtual|platform}
 LEVELS=${LEVELS:-"100 200 400 800"}
 DURATION=${DURATION:-30}
 WARMUP=${WARMUP:-5}
-ADMIN=bench-admin
+ADMIN=$(openssl rand -hex 32)
 RESULTS=bench/results.csv
 
 case "$MODE" in

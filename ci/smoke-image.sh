@@ -14,7 +14,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 IMAGE=${1:?usage: ci/smoke-image.sh <image>}
-ADMIN=ci-admin-token
+ADMIN=$(openssl rand -hex 32)
 NAME=gateway-smoke
 MOCK_PID=
 # mock 每个请求固定输入 10 个 token、输出 MOCK_TOKENS 个；mock-gpt 单价 0.15 / 0.60 美元每百万 token
@@ -36,6 +36,10 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== MySQL and Redis"
+sh init-env.sh
+MYSQL_PASSWORD=$(sed -n "s/^MYSQL_PASSWORD=//p" .env)
+export MYSQL_PASSWORD
+test -n "$MYSQL_PASSWORD"
 docker compose up -d --wait mysql redis
 
 echo "== mock upstream"
@@ -45,7 +49,7 @@ for _ in $(seq 1 30); do curl -s -o /dev/null localhost:9000 && break; sleep 1; 
 
 echo "== gateway container"
 docker run -d --name "$NAME" --network host \
-  -e GATEWAY_ADMIN_TOKEN=$ADMIN -e GATEWAY_REQUIRE_SAFE_EVICTION=true \
+  -e MYSQL_PASSWORD -e GATEWAY_ADMIN_TOKEN=$ADMIN -e GATEWAY_REQUIRE_SAFE_EVICTION=true \
   "$IMAGE" >/dev/null
 STATUS=
 for _ in $(seq 1 120); do
@@ -76,7 +80,7 @@ curl -sfN -o /tmp/smoke-stream.txt localhost:8080/v1/chat/completions -H "Author
   || fail "streaming request failed"
 python3 ci/check_response.py stream /tmp/smoke-stream.txt $MOCK_TOKENS || fail "wrong streaming response"
 
-mysql_q() { docker compose exec -T mysql mysql -ugateway -pgateway llm_gateway -N -B -e "$1" 2>/dev/null; }
+mysql_q() { docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -ugateway llm_gateway -N -B -e "$1"' sh "$1" 2>/dev/null; }
 ROWS=
 PENDING=
 for _ in $(seq 1 30); do

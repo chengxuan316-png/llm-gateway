@@ -30,7 +30,7 @@ DURATION=${DURATION:-30}
 WARMUP=${WARMUP:-5}
 SAMPLE=${SAMPLE:-0}
 LABEL=${LABEL:-"$MODE-t$THREADS-i$INSTANCES-redis_$REDIS-m$METERED-$JOURNAL"}
-ADMIN=bench-admin
+ADMIN=$(openssl rand -hex 32)
 RESULTS=bench/matrix.csv
 REDIS_CONTAINER=llm-gateway-redis-1
 
@@ -115,7 +115,7 @@ if [ "$SAMPLE" -gt 0 ]; then
     START=$(date +%s)
     while true; do
       sleep "$SAMPLE"
-      PENDING=$(docker exec llm-gateway-mysql-1 mysql -ugateway -pgateway llm_gateway -N -B \
+      PENDING=$(docker exec llm-gateway-mysql-1 sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -ugateway llm_gateway -N -B "$@"' sh \
         -e "SELECT COUNT(*) FROM usage_logs WHERE redis_pending" 2>/dev/null || echo -1)
       echo "$(( $(date +%s) - START )),$(heap_mb),$(metric jvm_threads_live_threads),$(metric hikaricp_connections_active),$(metric process_files_open_files),$(metric gateway_inflight_requests),$(metric gateway_usage_journal_lag_bytes),$PENDING" >> "$SOAK"
     done

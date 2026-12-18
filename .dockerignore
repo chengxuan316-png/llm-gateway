@@ -4,3 +4,13 @@ chaos/out
 cluster/out
 eval/out
 .git
+
+**/.env*
+**/*.log
+**/*.pem
+**/*.key
+**/*.db
+**/*.sql.gz
+**/.secrets
+.idea
+.vscode

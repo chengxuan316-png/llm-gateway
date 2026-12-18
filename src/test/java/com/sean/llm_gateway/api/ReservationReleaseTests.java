@@ -8,6 +8,7 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -38,6 +39,13 @@ class ReservationReleaseTests extends GatewayTestSupport {
 
     @Autowired
     JdbcTemplate jdbc;
+
+    // The shared Testcontainers Redis can still hold reservations from other
+    // test classes. Advance their clock before testing the global release count.
+    @BeforeEach
+    void releasePriorTestReservations() {
+        quota.releaseExpired(System.currentTimeMillis() + LATER);
+    }
 
     @Test
     void aReservationThatNeverSettlesIsRefunded() {

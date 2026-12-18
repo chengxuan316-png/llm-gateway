@@ -41,3 +41,26 @@ eval/out/
 ### 本地临时文件（工具生成，不提交） ###
 .claude-tmp/
 Claude outputs/
+
+# Local credentials, private exports and runtime data
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.jks
+*.log
+*.dump
+*.sql.gz
+*.sqlite*
+*.db
+*.db-*
+*.zip
+*.tar.gz
+*.har
+*.jfr
+*.hprof
+*.local
+.secrets/
+.DS_Store

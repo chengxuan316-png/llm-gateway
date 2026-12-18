@@ -1,27 +1,27 @@
 # 本地开发依赖：docker compose up -d 启动 MySQL 和 Redis，docker compose down 停止（加 -v 会连数据一起删）
 # 多实例实验：docker compose --profile cluster up -d nginx（见 cluster/run.py）
-# 监控：docker compose --profile monitoring up -d 额外启动 Prometheus（:9090）、Tempo（调用链，OTLP 收 :4318）和 Grafana（:3000，admin/admin）
+# 监控：docker compose --profile monitoring up -d 额外启动 Prometheus（:9090）、Tempo（调用链，OTLP 收 :4318）和 Grafana（:3000，管理员密码见 .env）
 services:
   mysql:
     image: mysql:8.4
     environment:
       MYSQL_DATABASE: llm_gateway
       MYSQL_USER: gateway
-      MYSQL_PASSWORD: gateway
-      MYSQL_ROOT_PASSWORD: root
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Run sh init-env.sh first}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Run sh init-env.sh first}
     ports:
-      - "3306:3306"
+      - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
     volumes:
       - mysql-data:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-ugateway", "-pgateway"]
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-ugateway"]
       interval: 5s
       retries: 20
 
   redis:
     image: redis:7.4-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -33,7 +33,7 @@ services:
     image: apache/kafka:3.9.0
     profiles: [kafka]
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -53,7 +53,7 @@ services:
     image: nginx:1.27-alpine
     profiles: [cluster]
     ports:
-      - "8088:8088"
+      - "127.0.0.1:8088:8088"
     extra_hosts:
       - "host.docker.internal:host-gateway"   # Linux 上也能从容器访问宿主机
     volumes:
@@ -63,7 +63,7 @@ services:
     image: prom/prometheus:v3.5.0
     profiles: [monitoring]
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     extra_hosts:
@@ -74,9 +74,9 @@ services:
     profiles: [monitoring]
     command: ["-config.file=/etc/tempo.yml"]
     ports:
-      - "3200:3200"   # 查询 API（Grafana 用）
-      - "4317:4317"   # OTLP gRPC
-      - "4318:4318"   # OTLP HTTP：网关和旅行后端把 span 发到这里
+      - "127.0.0.1:3200:3200"   # 查询 API（Grafana 用）
+      - "127.0.0.1:4317:4317"   # OTLP gRPC
+      - "127.0.0.1:4318:4318"   # OTLP HTTP：网关和旅行后端把 span 发到这里
     volumes:
       - ./monitoring/tempo/tempo.yml:/etc/tempo.yml:ro
       - tempo-data:/var/tempo
@@ -85,11 +85,12 @@ services:
     image: grafana/grafana:12.1.0
     profiles: [monitoring]
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
-      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Run sh init-env.sh first}
       GF_AUTH_ANONYMOUS_ENABLED: "true"        # 本地看板免登录，只读
     volumes:
+      - grafana-data:/var/lib/grafana
       - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
@@ -99,3 +100,4 @@ services:
 volumes:
   mysql-data:
   tempo-data:
+  grafana-data:
